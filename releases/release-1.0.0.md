@@ -1,0 +1,33 @@
+# Dream Access 1.0.0 Release Notes
+
+**Release Date:** Unreleased
+
+Draft. The package has not been published.
+
+## Key Highlights
+
+Dream Access evaluates typed permissions for people and agents. The caller supplies verified facts and decides how to act on the verdict. No server, account service or database starts.
+
+## What's New
+
+- Scope roles and ownership by organization.
+- Check a person and each delegation in order.
+- Deny unmatched operations and respect explicit denials in any order.
+
+## Testing
+
+Run `make check` on the candidate. Record measured results and the test machine here before tagging.
+
+## Upgrading
+
+### Migration Guide
+
+This will be the first release.
+
+## Documentation
+
+Read the [getting started guide](../docs/guides/getting-started.md).
+
+## Community
+
+[Report an issue](https://github.com/TrustBound/dream_access/issues) or see the [security policy](../SECURITY.md) for a confidential report.
