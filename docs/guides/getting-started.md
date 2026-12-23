@@ -133,3 +133,44 @@ pub fn policy() -> Approval {
   // -> ByPolicy(ReviewPolicyRef("editorial", "v2"))
 }
 ```
+
+An organization can require an explicit agent rule (NeedsRule), allow a person to delegate ordinary permissions (Inherits), or ask a named reviewer (AsksFirst). NeedsRule applies when the caller omits the setting. The person must have permission first. Direct-only permissions stay direct. Each delegation checks the current path and carries existing review requirements forward. Self-authorized agents never borrow sponsor permissions.
+
+A permission naming an agent and operation still requires its role, ownership and conditions. A failed condition cannot be replaced with inherited access. A rule for a different operation does not name the agent for the current check. A matching explicit denial or review requirement remains in effect even alongside another grant.
+
+### Choose review for an unnamed agent <a href="https://github.com/TrustBound/dream_access/blob/1.0.0/test/snippets/delegation.gleam"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a>
+
+```gleam
+import dream_access.{
+  type Verdict, Action, Actor, AsksFirst, ForPerson, Principal, allow,
+  authorize_action, permission, role, rules, set_agent_default,
+}
+import gleam/option.{None}
+
+pub fn delegation() -> Verdict {
+  let policy =
+    rules()
+    |> set_agent_default(AsksFirst(role("reviewer")))
+    |> allow(role("member"), to: permission("read"))
+  let person = Principal("sam", "studio", ["member"])
+  let actor = Actor(ForPerson(person), ["assistant"])
+  authorize_action(policy, actor, Action("read", "studio", None))
+  // -> Ask(AnsweredBy(role("reviewer")))
+}
+```
+
+### Keep the mode when rebuilding rules <a href="https://github.com/TrustBound/dream_access/blob/1.0.0/test/snippets/reload.gleam"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a>
+
+```gleam
+import dream_access.{
+  type Rules, Inherits, allow, get_agent_default, permission, role, rules,
+  set_agent_default,
+}
+
+pub fn reload() -> Rules(String) {
+  let current = rules() |> set_agent_default(Inherits)
+  rules()
+  |> set_agent_default(get_agent_default(current))
+  |> allow(role("member"), to: permission("read"))
+}
+```

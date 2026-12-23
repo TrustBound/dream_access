@@ -2,10 +2,11 @@
 
 import dream_access.{
   type Action, type Actor, Action, Actor, Allow, AnsweredBy, AsItself, Ask,
-  ByPolicy, Deny, ForPerson, GrantId, Outstanding, Principal, ReviewPolicyRef,
-  StandingInFor, add_approval, allow, anyone, ask, authorize_action,
-  create_any_agent_matcher, create_review_requirement, deny, directly, itself,
-  owner, permission, role, rules, through, when,
+  AsksFirst, ByPolicy, Deny, ForPerson, GrantId, Inherits, NeedsRule,
+  Outstanding, Principal, ReviewPolicyRef, StandingInFor, add_approval, allow,
+  anyone, ask, authorize_action, create_any_agent_matcher,
+  create_review_requirement, deny, directly, get_agent_default, itself, owner,
+  permission, role, rules, set_agent_default, through, when,
 }
 import dream_test/coverage.{json_path, minimum_percent, show_missing}
 import dream_test/matchers.{be_equal, or_fail_with, should}
@@ -16,8 +17,10 @@ import dream_test/unit.{describe, it}
 import gleam/option.{None, Some}
 import snippets/basic.{basic}
 import snippets/condition.{condition}
+import snippets/delegation.{delegation}
 import snippets/paths.{paths}
 import snippets/policy.{policy}
+import snippets/reload.{reload}
 import snippets/review.{review}
 import snippets/self.{self}
 
@@ -27,7 +30,7 @@ type Operation {
 }
 
 pub fn main() {
-  runner.new([tests()])
+  runner.new([tests(), mode_tests()])
   |> results_reporters([bdd.new()])
   |> runner.coverage(
     coverage.new()
@@ -1114,6 +1117,786 @@ pub fn tests() -> TestSuite {
       |> be_equal(ByPolicy(ReviewPolicyRef("editorial", "v2")))
       |> or_fail_with(
         "Expected the operation to use the version supplied by the policy example",
+      )
+    }),
+  ])
+}
+
+fn mode_tests() -> TestSuite {
+  describe("Agent authority modes", [
+    it(
+      "keep a failed condition on a catch-all agent permission from inheriting",
+      fn() {
+        // Arrange
+        let policy =
+          rules()
+          |> allow(role("editor"), to: permission(Read))
+          |> set_agent_default(Inherits)
+          |> allow(
+            create_any_agent_matcher(anyone()),
+            to: when(permission(Read), is_guest),
+          )
+        let person = Principal("lee", "lab", ["editor"])
+        let actor = Actor(ForPerson(person), ["reader"])
+        let action = Action(Read, "lab", Some("lee"))
+
+        // Act
+        let actual = authorize_action(policy, actor, action)
+
+        // Assert
+        actual
+        |> should
+        |> be_equal(Deny(
+          "Add an allow rule with through for this agent and operation.",
+        ))
+        |> or_fail_with(
+          "Expected the operation to keep a failed condition on a catch-all agent permission from inheriting",
+        )
+      },
+    ),
+    it("permit an explicit delegation backed by a direct-only rule", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(directly(role("editor")), to: permission(Read))
+        |> set_agent_default(Inherits)
+        |> allow(through(role("editor"), "reader"), to: permission(Read))
+      let person = Principal("lee", "lab", ["editor"])
+      let actor = Actor(ForPerson(person), ["reader"])
+      let action = Action(Read, "lab", Some("lee"))
+
+      // Act
+      let actual = authorize_action(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Allow)
+      |> or_fail_with(
+        "Expected the operation to permit an explicit delegation backed by a direct-only rule",
+      )
+    }),
+    it(
+      "preserve a delegated condition on a personal deny despite a named allow",
+      fn() {
+        // Arrange
+        let policy =
+          rules()
+          |> allow(role("editor"), to: permission(Read))
+          |> set_agent_default(Inherits)
+          |> deny(anyone(), to: when(permission(Read), is_guest))
+          |> allow(through(anyone(), "guest"), to: permission(Read))
+        let person = Principal("lee", "lab", ["editor"])
+        let actor = Actor(ForPerson(person), ["guest"])
+        let action = Action(Read, "lab", Some("lee"))
+
+        // Act
+        let actual = authorize_action(policy, actor, action)
+
+        // Assert
+        actual
+        |> should
+        |> be_equal(Deny("An explicit deny rule applies."))
+        |> or_fail_with(
+          "Expected the operation to preserve a delegated condition on a personal deny despite a named allow",
+        )
+      },
+    ),
+    it("retain a conditional review alongside a named allow", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(role("editor"), to: permission(Read))
+        |> set_agent_default(Inherits)
+        |> allow(
+          anyone(),
+          to: when(
+            add_approval(permission(Read), ask(answered_by: role("reviewer"))),
+            is_guest,
+          ),
+        )
+        |> allow(through(anyone(), "guest"), to: permission(Read))
+      let person = Principal("lee", "lab", ["editor"])
+      let actor = Actor(ForPerson(person), ["guest"])
+      let action = Action(Read, "lab", Some("lee"))
+
+      // Act
+      let actual = authorize_action(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Ask(AnsweredBy(role("reviewer"))))
+      |> or_fail_with(
+        "Expected the operation to retain a conditional review alongside a named allow",
+      )
+    }),
+    it("keep an agent scoped to its declared role under inheritance", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(role("editor"), to: permission(Read))
+        |> set_agent_default(Inherits)
+        |> allow(through(role("manager"), "reader"), to: permission(Read))
+      let person = Principal("lee", "lab", ["editor"])
+      let actor = Actor(ForPerson(person), ["reader"])
+      let action = Action(Read, "lab", Some("lee"))
+
+      // Act
+      let actual = authorize_action(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Deny(
+        "Add an allow rule with through for this agent and operation.",
+      ))
+      |> or_fail_with(
+        "Expected the operation to keep an agent scoped to its declared role under inheritance",
+      )
+    }),
+    it("preserve inherited access for other operations on a named agent", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(role("editor"), to: permission(Read))
+        |> set_agent_default(Inherits)
+        |> allow(through(role("manager"), "reader"), to: permission(Edit))
+      let person = Principal("lee", "lab", ["editor"])
+      let actor = Actor(ForPerson(person), ["reader"])
+      let action = Action(Read, "lab", Some("lee"))
+
+      // Act
+      let actual = authorize_action(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Allow)
+      |> or_fail_with(
+        "Expected the operation to preserve inherited access for other operations on a named agent",
+      )
+    }),
+    it("preserve personal review alongside review first mode", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(
+          anyone(),
+          to: add_approval(permission(Read), ask(answered_by: role("editor"))),
+        )
+        |> set_agent_default(AsksFirst(role("reviewer")))
+      let person = Principal("lee", "lab", ["editor"])
+      let actor = Actor(ForPerson(person), ["reader"])
+      let action = Action(Read, "lab", Some("lee"))
+
+      // Act
+      let actual = authorize_action(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(
+        Ask(Outstanding(
+          AnsweredBy(role("editor")),
+          AnsweredBy(role("reviewer")),
+        )),
+      )
+      |> or_fail_with(
+        "Expected the operation to preserve personal review alongside review first mode",
+      )
+    }),
+    it("require a rule when no mode was selected", fn() {
+      // Act
+      let actual = get_agent_default(rules())
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(NeedsRule)
+      |> or_fail_with(
+        "Expected the operation to require a rule when no mode was selected",
+      )
+    }),
+    it("keep review mode while applying both types of rule", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(role("editor"), to: permission(Read))
+        |> set_agent_default(AsksFirst(role("reviewer")))
+        |> deny(role("guest"), to: permission(Read))
+
+      // Act
+      let actual = get_agent_default(policy)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(AsksFirst(role("reviewer")))
+      |> or_fail_with(
+        "Expected the operation to keep review mode while applying both types of rule",
+      )
+    }),
+    it("restore the saved reviewer binding on a fresh rule list", fn() {
+      // Arrange
+      let saved =
+        rules()
+        |> allow(role("editor"), to: permission(Read))
+        |> set_agent_default(AsksFirst(role("reviewer")))
+      let policy =
+        rules()
+        |> set_agent_default(get_agent_default(saved))
+        |> allow(role("editor"), to: permission(Read))
+      let person = Principal("lee", "lab", ["editor"])
+      let actor = Actor(ForPerson(person), ["reader"])
+      let action = Action(Read, "lab", None)
+
+      // Act
+      let actual = authorize_action(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Ask(AnsweredBy(role("reviewer"))))
+      |> or_fail_with(
+        "Expected the operation to restore the saved reviewer binding on a fresh rule list",
+      )
+    }),
+    it("refuse an unnamed agent when an explicit rule is required", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(role("editor"), to: permission(Read))
+        |> set_agent_default(Inherits)
+        |> set_agent_default(NeedsRule)
+      let person = Principal("lee", "lab", ["editor"])
+      let actor = Actor(ForPerson(person), ["reader"])
+      let action = Action(Read, "lab", Some("lee"))
+
+      // Act
+      let actual = authorize_action(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Deny(
+        "Add an allow rule with through for this agent and operation.",
+      ))
+      |> or_fail_with(
+        "Expected the operation to refuse an unnamed agent when an explicit rule is required",
+      )
+    }),
+    it("inherit personal permission for the same actor and action", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(role("editor"), to: permission(Read))
+        |> set_agent_default(Inherits)
+      let person = Principal("lee", "lab", ["editor"])
+      let actor = Actor(ForPerson(person), ["reader"])
+      let action = Action(Read, "lab", Some("lee"))
+
+      // Act
+      let actual = authorize_action(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Allow)
+      |> or_fail_with(
+        "Expected the operation to inherit personal permission for the same actor and action",
+      )
+    }),
+    it("ask the selected reviewer for the same actor and action", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(role("editor"), to: permission(Read))
+        |> set_agent_default(AsksFirst(role("reviewer")))
+      let person = Principal("lee", "lab", ["editor"])
+      let actor = Actor(ForPerson(person), ["reader"])
+      let action = Action(Read, "lab", Some("lee"))
+
+      // Act
+      let actual = authorize_action(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Ask(AnsweredBy(role("reviewer"))))
+      |> or_fail_with(
+        "Expected the operation to ask the selected reviewer for the same actor and action",
+      )
+    }),
+    it("honor explicit agent permission before the fallback", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(role("editor"), to: permission(Read))
+        |> set_agent_default(AsksFirst(role("reviewer")))
+        |> allow(through(role("editor"), "reader"), to: permission(Read))
+      let person = Principal("lee", "lab", ["editor"])
+      let actor = Actor(ForPerson(person), ["reader"])
+      let action = Action(Read, "lab", Some("lee"))
+
+      // Act
+      let actual = authorize_action(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Allow)
+      |> or_fail_with(
+        "Expected the operation to honor explicit agent permission before the fallback",
+      )
+    }),
+    it("deny an explicitly forbidden agent under inheritance", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(role("editor"), to: permission(Read))
+        |> set_agent_default(Inherits)
+        |> deny(through(anyone(), "reader"), to: permission(Read))
+      let person = Principal("lee", "lab", ["editor"])
+      let actor = Actor(ForPerson(person), ["reader"])
+      let action = Action(Read, "lab", Some("lee"))
+
+      // Act
+      let actual = authorize_action(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Deny("An explicit deny rule applies."))
+      |> or_fail_with(
+        "Expected the operation to deny an explicitly forbidden agent under inheritance",
+      )
+    }),
+    it("deny an explicitly forbidden agent before review", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(role("editor"), to: permission(Read))
+        |> set_agent_default(AsksFirst(role("reviewer")))
+        |> deny(through(anyone(), "reader"), to: permission(Read))
+      let person = Principal("lee", "lab", ["editor"])
+      let actor = Actor(ForPerson(person), ["reader"])
+      let action = Action(Read, "lab", Some("lee"))
+
+      // Act
+      let actual = authorize_action(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Deny("An explicit deny rule applies."))
+      |> or_fail_with(
+        "Expected the operation to deny an explicitly forbidden agent before review",
+      )
+    }),
+    it("refuse review when the principal lacks permission", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(role("editor"), to: permission(Read))
+        |> set_agent_default(AsksFirst(role("reviewer")))
+      let person = Principal("lee", "lab", [])
+      let actor = Actor(ForPerson(person), ["reader"])
+      let action = Action(Read, "lab", Some("lee"))
+
+      // Act
+      let actual = authorize_action(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Deny("Add an allow rule for this authority and operation."))
+      |> or_fail_with(
+        "Expected the operation to refuse review when the principal lacks permission",
+      )
+    }),
+    it("refuse inheritance when the principal lacks permission", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(role("editor"), to: permission(Read))
+        |> set_agent_default(Inherits)
+      let person = Principal("lee", "lab", [])
+      let actor = Actor(ForPerson(person), ["reader"])
+      let action = Action(Read, "lab", Some("lee"))
+
+      // Act
+      let actual = authorize_action(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Deny("Add an allow rule for this authority and operation."))
+      |> or_fail_with(
+        "Expected the operation to refuse inheritance when the principal lacks permission",
+      )
+    }),
+    it("keep a direct permission direct under inheritance", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(directly(role("editor")), to: permission(Read))
+        |> set_agent_default(Inherits)
+      let person = Principal("lee", "lab", ["editor"])
+      let actor = Actor(ForPerson(person), ["reader"])
+      let action = Action(Read, "lab", Some("lee"))
+
+      // Act
+      let actual = authorize_action(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Deny(
+        "Add an allow rule with through for this agent and operation.",
+      ))
+      |> or_fail_with(
+        "Expected the operation to keep a direct permission direct under inheritance",
+      )
+    }),
+    it("respect a permission limited to a person under review mode", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(directly(role("editor")), to: permission(Read))
+        |> set_agent_default(AsksFirst(role("reviewer")))
+      let person = Principal("lee", "lab", ["editor"])
+      let actor = Actor(ForPerson(person), ["reader"])
+      let action = Action(Read, "lab", Some("lee"))
+
+      // Act
+      let actual = authorize_action(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Deny(
+        "Add an allow rule with through for this agent and operation.",
+      ))
+      |> or_fail_with(
+        "Expected the operation to respect a permission limited to a person under review mode",
+      )
+    }),
+    it("protect a principal denial under inheritance", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(role("editor"), to: permission(Read))
+        |> set_agent_default(Inherits)
+        |> deny(role("editor"), to: permission(Read))
+      let person = Principal("lee", "lab", ["editor"])
+      let actor = Actor(ForPerson(person), ["reader"])
+      let action = Action(Read, "lab", Some("lee"))
+
+      // Act
+      let actual = authorize_action(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Deny("An explicit deny rule applies."))
+      |> or_fail_with(
+        "Expected the operation to protect a principal denial under inheritance",
+      )
+    }),
+    it("never permit a sponsored agent as its sponsor", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(role("editor"), to: permission(Read))
+        |> set_agent_default(Inherits)
+      let person = Principal("lee", "lab", ["editor"])
+      let actor = Actor(AsItself("scanner", "lab", [person]), [])
+      let action = Action(Read, "lab", Some("lee"))
+
+      // Act
+      let actual = authorize_action(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Deny("Add an allow rule for this authority and operation."))
+      |> or_fail_with(
+        "Expected the operation to never permit a sponsored agent as its sponsor",
+      )
+    }),
+    it("never offer sponsor review as personal delegation", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(role("editor"), to: permission(Read))
+        |> set_agent_default(AsksFirst(role("reviewer")))
+      let person = Principal("lee", "lab", ["editor"])
+      let actor = Actor(AsItself("scanner", "lab", [person]), [])
+      let action = Action(Read, "lab", Some("lee"))
+
+      // Act
+      let actual = authorize_action(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Deny("Add an allow rule for this authority and operation."))
+      |> or_fail_with(
+        "Expected the operation to never offer sponsor review as personal delegation",
+      )
+    }),
+    it("check every link when inheriting through a helper", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(role("editor"), to: permission(Read))
+        |> set_agent_default(Inherits)
+        |> deny(through(anyone(), "helper"), to: permission(Read))
+      let person = Principal("lee", "lab", ["editor"])
+      let actor = Actor(ForPerson(person), ["reader", "helper"])
+      let action = Action(Read, "lab", Some("lee"))
+
+      // Act
+      let actual = authorize_action(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Deny("An explicit deny rule applies."))
+      |> or_fail_with(
+        "Expected the operation to check every link when inheriting through a helper",
+      )
+    }),
+    it("preserve a principal review when inheriting", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(
+          anyone(),
+          to: add_approval(permission(Read), ask(answered_by: role("editor"))),
+        )
+        |> set_agent_default(Inherits)
+      let person = Principal("lee", "lab", ["editor"])
+      let actor = Actor(ForPerson(person), ["reader"])
+      let action = Action(Read, "lab", Some("lee"))
+
+      // Act
+      let actual = authorize_action(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Ask(AnsweredBy(role("editor"))))
+      |> or_fail_with(
+        "Expected the operation to preserve a principal review when inheriting",
+      )
+    }),
+    it("keep a path-specific review on an inherited action", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(role("editor"), to: permission(Read))
+        |> set_agent_default(Inherits)
+        |> allow(
+          anyone(),
+          to: when(
+            add_approval(permission(Read), ask(answered_by: role("reviewer"))),
+            is_guest,
+          ),
+        )
+      let person = Principal("lee", "lab", ["editor"])
+      let actor = Actor(ForPerson(person), ["guest"])
+      let action = Action(Read, "lab", Some("lee"))
+
+      // Act
+      let actual = authorize_action(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Ask(AnsweredBy(role("reviewer"))))
+      |> or_fail_with(
+        "Expected the operation to keep a path-specific review on an inherited action",
+      )
+    }),
+    it("preserve the requested role on a stand-in review", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(role("editor"), to: permission(Read))
+        |> set_agent_default(AsksFirst(role("reviewer")))
+      let person = Principal("lee", "lab", ["editor"])
+      let actor = Actor(StandingInFor(person, GrantId("active")), ["reader"])
+      let action = Action(Read, "lab", Some("lee"))
+
+      // Act
+      let actual = authorize_action(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Ask(AnsweredBy(role("reviewer"))))
+      |> or_fail_with(
+        "Expected the operation to preserve the requested role on a stand-in review",
+      )
+    }),
+    it("honor a personal rule denied by a delegated condition", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(role("editor"), to: permission(Read))
+        |> set_agent_default(Inherits)
+        |> deny(anyone(), to: when(permission(Read), is_guest))
+      let person = Principal("lee", "lab", ["editor"])
+      let actor = Actor(ForPerson(person), ["guest"])
+      let action = Action(Read, "lab", Some("lee"))
+
+      // Act
+      let actual = authorize_action(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Deny("An explicit deny rule applies."))
+      |> or_fail_with(
+        "Expected the operation to honor a personal rule denied by a delegated condition",
+      )
+    }),
+    it("never inherit around a failed condition on the named agent", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(role("editor"), to: permission(Read))
+        |> set_agent_default(Inherits)
+        |> allow(
+          through(anyone(), "reader"),
+          to: when(permission(Read), is_guest),
+        )
+      let person = Principal("lee", "lab", ["editor"])
+      let actor = Actor(ForPerson(person), ["reader"])
+      let action = Action(Read, "lab", Some("lee"))
+
+      // Act
+      let actual = authorize_action(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Deny(
+        "Add an allow rule with through for this agent and operation.",
+      ))
+      |> or_fail_with(
+        "Expected the operation to never inherit around a failed condition on the named agent",
+      )
+    }),
+    it("allow an unrelated unnamed agent when another is denied", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(role("editor"), to: permission(Read))
+        |> set_agent_default(Inherits)
+        |> deny(through(anyone(), "reader"), to: permission(Read))
+      let person = Principal("lee", "lab", ["editor"])
+      let actor = Actor(ForPerson(person), ["other"])
+      let action = Action(Read, "lab", Some("lee"))
+
+      // Act
+      let actual = authorize_action(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Allow)
+      |> or_fail_with(
+        "Expected the operation to allow an unrelated unnamed agent when another is denied",
+      )
+    }),
+    it("retain the organization boundary when inheriting", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(role("editor"), to: permission(Read))
+        |> set_agent_default(Inherits)
+      let person = Principal("lee", "lab", ["editor"])
+      let actor = Actor(ForPerson(person), ["reader"])
+      let action = Action(Read, "other", None)
+
+      // Act
+      let actual = authorize_action(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Deny("Supply current authority for this organization."))
+      |> or_fail_with(
+        "Expected the operation to retain the organization boundary when inheriting",
+      )
+    }),
+    it("keep the owner check under inheritance", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(owner(), to: permission(Read))
+        |> set_agent_default(Inherits)
+      let person = Principal("lee", "lab", ["editor"])
+      let actor = Actor(ForPerson(person), ["reader"])
+      let action = Action(Read, "lab", Some("lee"))
+
+      // Act
+      let actual = authorize_action(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Allow)
+      |> or_fail_with(
+        "Expected the operation to keep the owner check under inheritance",
+      )
+    }),
+    it("never inherit access to another owner", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(owner(), to: permission(Read))
+        |> set_agent_default(Inherits)
+      let person = Principal("lee", "lab", ["editor"])
+      let actor = Actor(ForPerson(person), ["reader"])
+      let action = Action(Read, "lab", Some("another"))
+
+      // Act
+      let actual = authorize_action(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Deny("Add an allow rule for this authority and operation."))
+      |> or_fail_with(
+        "Expected the operation to never inherit access to another owner",
+      )
+    }),
+    it("use the guide reviewer for an unnamed delegation", fn() {
+      // Act
+      let actual = delegation()
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Ask(AnsweredBy(role("reviewer"))))
+      |> or_fail_with(
+        "Expected the operation to use the guide reviewer for an unnamed delegation",
+      )
+    }),
+    it("read the inherited mode from the rebuilt rule list", fn() {
+      // Act
+      let actual = get_agent_default(reload())
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Inherits)
+      |> or_fail_with(
+        "Expected the operation to read the inherited mode from the rebuilt rule list",
       )
     }),
   ])

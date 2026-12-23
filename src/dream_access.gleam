@@ -2,7 +2,7 @@
 //// Supply current identities, grants and ownership from a trusted source.
 //// A verdict authorizes no later write without a fresh check.
 
-import gleam/list.{all, append, contains, fold, last}
+import gleam/list.{all, any, append, contains, fold, last}
 import gleam/option.{type Option, None, Some}
 
 /// The authenticated person and their current organization membership.
@@ -75,9 +75,19 @@ pub opaque type Permission(operation) {
   )
 }
 
+/// How to handle a delegation without an applicable agent rule.
+pub type AgentDefault {
+  /// Require explicit permission for each agent.
+  NeedsRule
+  /// A person can delegate their ordinary permissions.
+  Inherits
+  /// The caller must obtain review from the supplied matcher.
+  AsksFirst(approver: Matcher)
+}
+
 /// A set of rules scoped by the caller to one organization.
 pub opaque type Rules(operation) {
-  Rules(entries: List(Entry(operation)))
+  Rules(entries: List(Entry(operation)), agent_default: AgentDefault)
 }
 
 /// Permission, pending review or a safe explanation for the caller.
@@ -133,7 +143,58 @@ type Check(operation) {
 /// }
 /// ```
 pub fn rules() -> Rules(operation) {
-  Rules([])
+  Rules([], NeedsRule)
+}
+
+/// Set the policy for an unnamed agent. Explicit decisions keep precedence.
+/// The principal must qualify even when the policy requests review.
+///
+/// ### Choose review for an unnamed agent <a href="https://github.com/TrustBound/dream_access/blob/1.0.0/test/snippets/delegation.gleam"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a>
+///
+/// ```gleam
+/// import dream_access.{
+///   type Verdict, Action, Actor, AsksFirst, ForPerson, Principal, allow,
+///   authorize_action, permission, role, rules, set_agent_default,
+/// }
+/// import gleam/option.{None}
+///
+/// pub fn delegation() -> Verdict {
+///   let policy =
+///     rules()
+///     |> set_agent_default(AsksFirst(role("reviewer")))
+///     |> allow(role("member"), to: permission("read"))
+///   let person = Principal("sam", "studio", ["member"])
+///   let actor = Actor(ForPerson(person), ["assistant"])
+///   authorize_action(policy, actor, Action("read", "studio", None))
+///   // -> Ask(AnsweredBy(role("reviewer")))
+/// }
+/// ```
+pub fn set_agent_default(
+  rules: Rules(operation),
+  mode: AgentDefault,
+) -> Rules(operation) {
+  Rules(..rules, agent_default: mode)
+}
+
+/// Read the mode to retain it when rebuilding the organization's rules.
+///
+/// ### Keep the mode when rebuilding rules <a href="https://github.com/TrustBound/dream_access/blob/1.0.0/test/snippets/reload.gleam"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a>
+///
+/// ```gleam
+/// import dream_access.{
+///   type Rules, Inherits, allow, get_agent_default, permission, role, rules,
+///   set_agent_default,
+/// }
+///
+/// pub fn reload() -> Rules(String) {
+///   let current = rules() |> set_agent_default(Inherits)
+///   rules()
+///   |> set_agent_default(get_agent_default(current))
+///   |> allow(role("member"), to: permission("read"))
+/// }
+/// ```
+pub fn get_agent_default(rules: Rules(operation)) -> AgentDefault {
+  rules.agent_default
 }
 
 /// Select people, including those with no roles. Self-authorized agents need their own rule.
@@ -506,7 +567,7 @@ pub fn allow(
   who: Matcher,
   to permission: Permission(operation),
 ) -> Rules(operation) {
-  Rules([Entry(who, permission, Permit), ..rules.entries])
+  Rules(..rules, entries: [Entry(who, permission, Permit), ..rules.entries])
 }
 
 /// Refuse a matching operation regardless of rule order.
@@ -543,7 +604,7 @@ pub fn deny(
   who: Matcher,
   to permission: Permission(operation),
 ) -> Rules(operation) {
-  Rules([Entry(who, permission, Refuse), ..rules.entries])
+  Rules(..rules, entries: [Entry(who, permission, Refuse), ..rules.entries])
 }
 
 /// Check the current authority and every delegation against the same rule set.
@@ -667,7 +728,7 @@ fn authorize_link(
   rules: Rules(operation),
   action: Action(operation),
 ) -> Verdict {
-  let decision = authorize_one(rules, current, action)
+  let decision = authorize_agent(rules, current, action, previous)
   authorize_links(
     rest,
     current,
@@ -675,6 +736,118 @@ fn authorize_link(
     rules,
     action,
   )
+}
+
+// Only a delegated person reaches this point, after checking the principal.
+// An agent acting as itself never falls back to its sponsors.
+fn authorize_agent(
+  rules: Rules(operation),
+  actor: Actor,
+  action: Action(operation),
+  previous: Verdict,
+) -> Verdict {
+  let check = fold(rules.entries, Check(actor, action, None), apply_entry)
+  case check.result {
+    Some(verdict) -> apply_restrictions(rules.entries, check, previous, verdict)
+    None -> authorize_fallback(rules, check, previous)
+  }
+}
+
+// Explicit grants cannot remove a denial or review that depends on the
+// actual agent path. Direct-only personal grants need no fallback here.
+fn apply_restrictions(
+  entries: List(Entry(operation)),
+  check: Check(operation),
+  previous: Verdict,
+  explicit: Verdict,
+) -> Verdict {
+  let personal = fold(entries, Check(..check, result: None), apply_personal)
+  case personal.result {
+    None -> explicit
+    Some(result) ->
+      apply_verdict(explicit, omit_repeated_review(result, previous))
+  }
+}
+
+fn authorize_fallback(
+  rules: Rules(operation),
+  check: Check(operation),
+  previous: Verdict,
+) -> Verdict {
+  case rules.agent_default {
+    NeedsRule -> get_verdict(None, check.actor.through)
+    mode -> authorize_unnamed(rules.entries, check, mode, previous)
+  }
+}
+
+fn authorize_unnamed(
+  entries: List(Entry(operation)),
+  check: Check(operation),
+  mode: AgentDefault,
+  previous: Verdict,
+) -> Verdict {
+  // A named grant that failed its subject or condition cannot be replaced
+  // by a broader default. A denial still only applies when it matches.
+  case any(entries, has_agent_permission(_, check)) {
+    True -> get_verdict(None, check.actor.through)
+    False -> apply_mode(mode, fold(entries, check, apply_personal), previous)
+  }
+}
+
+fn has_agent_permission(
+  entry: Entry(operation),
+  check: Check(operation),
+) -> Bool {
+  case entry.effect, entry.matcher {
+    Permit, Through(_, name) ->
+      entry.permission.operation == check.action.operation
+      && last(check.actor.through) == Ok(name)
+    Permit, ThroughAny(_) -> match_scope(check, entry)
+    _, _ -> False
+  }
+}
+
+fn match_scope(check: Check(operation), entry: Entry(operation)) -> Bool {
+  entry.permission.operation == check.action.operation
+  && match_actor(entry.matcher, check.actor, check.action.owner)
+}
+
+// Only plain personal rules can be inherited. Match the person, but pass
+// the actual path to each condition so a delegated request cannot bypass it.
+fn apply_personal(
+  check: Check(operation),
+  entry: Entry(operation),
+) -> Check(operation) {
+  case entry.matcher {
+    Anyone | Owner | Role(_) ->
+      apply_entry(check, Entry(..entry, matcher: ThroughAny(entry.matcher)))
+    _ -> check
+  }
+}
+
+fn apply_mode(
+  mode: AgentDefault,
+  check: Check(operation),
+  previous: Verdict,
+) -> Verdict {
+  case check.result, mode {
+    None, _ -> get_verdict(None, check.actor.through)
+    Some(Deny(reason)), _ -> Deny(reason)
+    Some(personal), AsksFirst(reviewer) ->
+      apply_verdict(
+        omit_repeated_review(personal, previous),
+        Ask(AnsweredBy(reviewer)),
+      )
+    Some(personal), _ -> omit_repeated_review(personal, previous)
+  }
+}
+
+// The caller already carries the principal's review forward.
+fn omit_repeated_review(personal: Verdict, previous: Verdict) -> Verdict {
+  case personal == previous {
+    True -> Allow
+    False -> personal
+  }
 }
 
 fn authorize_one(
@@ -699,7 +872,17 @@ fn apply_entry(
   check: Check(operation),
   entry: Entry(operation),
 ) -> Check(operation) {
-  case match_entry(check, entry) {
+  case match_scope(check, entry) {
+    False -> check
+    True -> apply_conditions(check, entry)
+  }
+}
+
+fn apply_conditions(
+  check: Check(operation),
+  entry: Entry(operation),
+) -> Check(operation) {
+  case all(entry.permission.conditions, match_condition(_, check)) {
     False -> check
     True ->
       Check(..check, result: Some(apply_entry_verdict(check.result, entry)))
@@ -740,16 +923,6 @@ fn apply_verdict(first: Verdict, second: Verdict) -> Verdict {
     Ask(_), Allow -> first
     Allow, _ -> second
   }
-}
-
-fn match_entry(check: Check(operation), entry: Entry(operation)) -> Bool {
-  entry.permission.operation == check.action.operation
-  && match_request(check, entry)
-}
-
-fn match_request(check: Check(operation), entry: Entry(operation)) -> Bool {
-  match_actor(entry.matcher, check.actor, check.action.owner)
-  && all(entry.permission.conditions, match_condition(_, check))
 }
 
 fn match_condition(
