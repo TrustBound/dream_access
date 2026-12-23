@@ -43,6 +43,10 @@ pub opaque type Matcher {
   Anyone
   Owner
   Role(String)
+  Directly(Matcher)
+  Through(Matcher, String)
+  ThroughAny(Matcher)
+  Itself(String)
 }
 
 /// A typed operation with optional conditions evaluated on the current facts.
@@ -191,6 +195,116 @@ pub fn role(name: String) -> Matcher {
 /// ```
 pub fn owner() -> Matcher {
   Owner
+}
+
+/// Select a person acting directly, without covering a delegated action.
+///
+/// ### Delegate to a named agent <a href="https://github.com/TrustBound/dream_access/blob/1.0.0/test/snippets/paths.gleam"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a>
+///
+/// ```gleam
+/// import dream_access.{
+///   type Verdict, Action, Actor, ForPerson, Principal, allow, authorize_action,
+///   create_any_agent_matcher, directly, permission, role, rules, through,
+/// }
+/// import gleam/option.{None}
+///
+/// pub fn paths() -> Verdict {
+///   let member = role("member")
+///   let policy =
+///     rules()
+///     |> allow(directly(member), to: permission("read"))
+///     |> allow(through(member, "indexer"), to: permission("read"))
+///     |> allow(member, to: permission("list"))
+///     |> allow(create_any_agent_matcher(member), to: permission("list"))
+///   let person = Principal("sam", "studio", ["member"])
+///   let actor = Actor(ForPerson(person), ["indexer"])
+///   authorize_action(policy, actor, Action("read", "studio", None))
+///   // -> Allow
+/// }
+/// ```
+pub fn directly(person: Matcher) -> Matcher {
+  Directly(person)
+}
+
+/// Select a person acting through a particular agent.
+///
+/// ### Delegate to a named agent <a href="https://github.com/TrustBound/dream_access/blob/1.0.0/test/snippets/paths.gleam"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a>
+///
+/// ```gleam
+/// import dream_access.{
+///   type Verdict, Action, Actor, ForPerson, Principal, allow, authorize_action,
+///   create_any_agent_matcher, directly, permission, role, rules, through,
+/// }
+/// import gleam/option.{None}
+///
+/// pub fn paths() -> Verdict {
+///   let member = role("member")
+///   let policy =
+///     rules()
+///     |> allow(directly(member), to: permission("read"))
+///     |> allow(through(member, "indexer"), to: permission("read"))
+///     |> allow(member, to: permission("list"))
+///     |> allow(create_any_agent_matcher(member), to: permission("list"))
+///   let person = Principal("sam", "studio", ["member"])
+///   let actor = Actor(ForPerson(person), ["indexer"])
+///   authorize_action(policy, actor, Action("read", "studio", None))
+///   // -> Allow
+/// }
+/// ```
+pub fn through(person: Matcher, agent: String) -> Matcher {
+  Through(person, agent)
+}
+
+/// Select a person acting through any agent. The person's own permission still applies.
+///
+/// ### Delegate to a named agent <a href="https://github.com/TrustBound/dream_access/blob/1.0.0/test/snippets/paths.gleam"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a>
+///
+/// ```gleam
+/// import dream_access.{
+///   type Verdict, Action, Actor, ForPerson, Principal, allow, authorize_action,
+///   create_any_agent_matcher, directly, permission, role, rules, through,
+/// }
+/// import gleam/option.{None}
+///
+/// pub fn paths() -> Verdict {
+///   let member = role("member")
+///   let policy =
+///     rules()
+///     |> allow(directly(member), to: permission("read"))
+///     |> allow(through(member, "indexer"), to: permission("read"))
+///     |> allow(member, to: permission("list"))
+///     |> allow(create_any_agent_matcher(member), to: permission("list"))
+///   let person = Principal("sam", "studio", ["member"])
+///   let actor = Actor(ForPerson(person), ["indexer"])
+///   authorize_action(policy, actor, Action("read", "studio", None))
+///   // -> Allow
+/// }
+/// ```
+pub fn create_any_agent_matcher(person: Matcher) -> Matcher {
+  ThroughAny(person)
+}
+
+/// Select only this agent operating under its own authority.
+///
+/// ### Authorize an independent agent <a href="https://github.com/TrustBound/dream_access/blob/1.0.0/test/snippets/self.gleam"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a>
+///
+/// ```gleam
+/// import dream_access.{
+///   type Verdict, Action, Actor, AsItself, Principal, allow, authorize_action,
+///   itself, permission, rules,
+/// }
+/// import gleam/option.{None}
+///
+/// pub fn self() -> Verdict {
+///   let policy = rules() |> allow(itself("indexer"), to: permission("list"))
+///   let sponsor = Principal("sam", "studio", [])
+///   let actor = Actor(AsItself("indexer", "studio", [sponsor]), [])
+///   authorize_action(policy, actor, Action("list", "studio", None))
+///   // -> Allow
+/// }
+/// ```
+pub fn itself(agent: String) -> Matcher {
+  Itself(agent)
 }
 
 /// Select an operation using a typed value supplied by the consumer.
