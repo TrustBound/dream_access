@@ -195,6 +195,10 @@ type Names(value) {
   )
 }
 
+type ReaderDenial {
+  ReaderDenial(reason: String)
+}
+
 type Entry(operation) {
   Entry(matcher: Matcher, permission: Permission(operation), effect: Effect)
 }
@@ -929,6 +933,111 @@ pub fn deserialize_rules(
     |> map_error(rule_fault_to_error),
   )
   parse_rules(data, names) |> map_error(rule_fault_to_error)
+}
+
+/// Compile the accountable actor and every reader into independent store
+/// predicates for one operation. Pass None for each unresolved reader.
+/// Resolve current memberships and grants in the harness. The store must
+/// apply every predicate to the same row before ranking, paging or writing.
+///
+/// ### Compile the current audience <a href="https://github.com/TrustBound/dream_access/blob/1.0.0/test/snippets/audience.gleam"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a>
+///
+/// ```gleam
+/// import dream_access.{
+///   type AudienceAccess, Actor, ForPerson, Principal, allow, authorize_audience,
+///   permission, role, rules,
+/// }
+/// import gleam/option.{Some}
+///
+/// pub fn audience() -> AudienceAccess {
+///   let policy =
+///     rules()
+///     |> allow(role("support"), to: permission("read"))
+///     |> allow(role("finance"), to: permission("read"))
+///   let lee = Actor(ForPerson(Principal("lee", "lab", ["support"])), [])
+///   let kim = Actor(ForPerson(Principal("kim", "lab", ["finance"])), [])
+///   authorize_audience(policy, "read", by: lee, readers: [Some(kim)])
+/// }
+/// ```
+pub fn authorize_audience(
+  rules: Rules(operation),
+  operation: operation,
+  by accountable: Actor,
+  readers readers: List(Option(Actor)),
+) -> AudienceAccess {
+  case validate_access(rules, operation) {
+    RequiresItem(reason) -> NoAudience(reason)
+    Queryable -> authorize_readers(rules, operation, accountable, readers)
+  }
+}
+
+fn authorize_readers(
+  rules: Rules(operation),
+  operation: operation,
+  accountable: Actor,
+  readers: List(Option(Actor)),
+) -> AudienceAccess {
+  let scope = get_organization(accountable.authority)
+  case authorize_reader(rules, operation, scope, Some(accountable)) {
+    Error(denial) -> NoAudience(denial.reason)
+    Ok(first) -> apply_readers(rules, operation, scope, first, readers)
+  }
+}
+
+fn get_organization(authority: Authority) -> String {
+  case authority {
+    ForPerson(person) | StandingInFor(person, _) -> person.organization
+    AsItself(_, organization, _) -> organization
+  }
+}
+
+fn apply_readers(
+  rules: Rules(operation),
+  operation: operation,
+  scope: String,
+  first: ReaderAccess,
+  readers: List(Option(Actor)),
+) -> AudienceAccess {
+  case try_map(readers, authorize_reader(rules, operation, scope, _)) {
+    Error(denial) -> NoAudience(denial.reason)
+    Ok(predicates) -> SharedAccess(first, predicates)
+  }
+}
+
+fn authorize_reader(
+  rules: Rules(operation),
+  operation: operation,
+  scope: String,
+  member: Option(Actor),
+) -> Result(ReaderAccess, ReaderDenial) {
+  case member {
+    None -> Error(ReaderDenial("Supply a current identity for every reader."))
+    Some(actor) -> authorize_member(rules, operation, scope, actor)
+  }
+}
+
+fn authorize_member(
+  rules: Rules(operation),
+  operation: operation,
+  scope: String,
+  actor: Actor,
+) -> Result(ReaderAccess, ReaderDenial) {
+  case get_organization(actor.authority) == scope {
+    False ->
+      Error(ReaderDenial("Every reader must belong to the same organization."))
+    True -> access_to_reader(authorize_rows(rules, actor, operation), actor)
+  }
+}
+
+fn access_to_reader(
+  access: Access,
+  actor: Actor,
+) -> Result(ReaderAccess, ReaderDenial) {
+  case access {
+    NoAccess(reason) -> Error(ReaderDenial(reason))
+    OwnAccess(_, _) -> Ok(OwnedRows(actor))
+    FullAccess(_, _) -> Ok(AllRows(actor))
+  }
 }
 
 fn has_item_requirement(entry: Entry(operation), operation: operation) -> Bool {

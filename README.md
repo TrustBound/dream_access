@@ -6,6 +6,7 @@ Dream Access evaluates typed permissions for people and agents. The caller suppl
 
 ## Features
 
+- Compile the accountable actor and every current reader into separate predicates for one store query.
 - Save and restore rules by registered name, preserving order, denials, delegation modes and reviewer requirements.
 - Validate rules for a query and distinguish denied, owner-only and full scopes for each current actor.
 - Choose explicit, inherited or review-first authority for an unnamed agent.

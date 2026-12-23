@@ -237,3 +237,25 @@ pub fn saved() -> Result(Verdict, Error(RuleFault)) {
   Ok(authorize_action(restored, actor, Action("read", "lab", None)))
 }
 ```
+
+The application identifies recipients, reloads current membership and checks delegated grants. Include every reader, passing None for missing authority. An empty list means the accountable actor alone. In one store query, require the organization, ownership scope and item audience to match independently for each reader. A support reader and a finance reader can share an item open to either role. A finance-only item fails the support predicate. An agent acting as itself has no sponsor roles or person ownership.
+
+### Compile the current audience <a href="https://github.com/TrustBound/dream_access/blob/1.0.0/test/snippets/audience.gleam"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a>
+
+```gleam
+import dream_access.{
+  type AudienceAccess, Actor, ForPerson, Principal, allow, authorize_audience,
+  permission, role, rules,
+}
+import gleam/option.{Some}
+
+pub fn audience() -> AudienceAccess {
+  let policy =
+    rules()
+    |> allow(role("support"), to: permission("read"))
+    |> allow(role("finance"), to: permission("read"))
+  let lee = Actor(ForPerson(Principal("lee", "lab", ["support"])), [])
+  let kim = Actor(ForPerson(Principal("kim", "lab", ["finance"])), [])
+  authorize_audience(policy, "read", by: lee, readers: [Some(kim)])
+}
+```
