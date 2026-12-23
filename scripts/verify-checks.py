@@ -1,5 +1,6 @@
 """Verify each failure using a disposable copy of a clean package build."""
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import tempfile
@@ -57,6 +58,26 @@ def main():
         reject_string_agent(copy, "a string path",
                             'dream_access.Actor(dream_access.ForPerson('
                             'dream_access.Principal("lee", "org", [])), ["support"])')
+
+        consumer = copy / "scripts/consumer"
+        reject_string_agent(consumer, "a downstream string delegation matcher",
+                            'dream_access.through(dream_access.anyone(), "support")')
+        # A lock with an unexpected indirect dependency must fail the graph check.
+        lock = consumer / "manifest.toml"
+        original_lock = lock.read_text()
+        check_graph = runpy.run_path(str(copy / "scripts/check-consumer.py"))["check_graph"]
+        for name in ("dream_agent", "dream_agent_http"):
+            fixture = f'packages = [{{ name = "{name}" }},'
+            lock.write_text(original_lock.replace("packages = [", fixture))
+            try:
+                check_graph(consumer.resolve())
+            except SystemExit as rejection:
+                if str(rejection) != f"Unexpected runtime or web dependencies: ['{name}']":
+                    raise
+                print(f"Detected a downstream {name} dependency")
+            else:
+                raise SystemExit(f"Undetected dependency on {name}")
+        lock.write_text(original_lock)
 
         internal = copy / "src" / package / "internal"
         internal.mkdir(parents=True, exist_ok=True)
