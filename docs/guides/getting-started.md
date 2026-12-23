@@ -174,3 +174,37 @@ pub fn reload() -> Rules(String) {
   |> allow(role("member"), to: permission("read"))
 }
 ```
+
+Validate each many-row operation when loading rules. A condition or approval binding needs an individual action check. A denial on owned items cannot be expressed as a grant on all rows, so it yields NoAccess. Enforce the organization and item audience even when a full scope or an owner match applies. A self-authorized agent receives no person roles from its sponsors.
+
+### Validate a many-row operation <a href="https://github.com/TrustBound/dream_access/blob/1.0.0/test/snippets/queryable.gleam"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a>
+
+```gleam
+import dream_access.{
+  type QuerySupport, add_approval, allow, anyone, ask, permission, role, rules,
+  validate_access,
+}
+
+pub fn queryable() -> QuerySupport {
+  let check = ask(answered_by: role("reviewer"))
+  let policy =
+    rules() |> allow(anyone(), to: add_approval(permission("edit"), check))
+  validate_access(policy, "edit")
+}
+```
+
+### Scope rows to the current owner <a href="https://github.com/TrustBound/dream_access/blob/1.0.0/test/snippets/scope.gleam"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a>
+
+```gleam
+import dream_access.{
+  type Access, Actor, ForPerson, Principal, allow, authorize_access, owner,
+  permission, rules,
+}
+
+pub fn scope() -> Access {
+  let policy = rules() |> allow(owner(), to: permission("read"))
+  let person = Principal("kim", "studio", ["editor"])
+  authorize_access(policy, Actor(ForPerson(person), []), "read")
+  // -> OwnAccess("studio", "kim")
+}
+```

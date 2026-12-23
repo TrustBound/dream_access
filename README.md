@@ -6,6 +6,7 @@ Dream Access evaluates typed permissions for people and agents. The caller suppl
 
 ## Features
 
+- Validate rules for a query and distinguish denied, owner-only and full scopes for each current actor.
 - Choose explicit, inherited or review-first authority for an unnamed agent.
 - Carry reviewer matchers and versioned application policies in an Ask verdict without running a queue.
 - Scope roles and ownership by organization.
