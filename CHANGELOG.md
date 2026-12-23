@@ -4,6 +4,7 @@
 
 ### Added
 
+- Capture the deciding rule and acting path with the verdict and compare policy results without exposing private values.
 - Persist exact review-policy references alongside reviewer matchers and reject unregistered versions on save and load.
 - Compile the accountable actor and every current reader into separate predicates for one store query.
 - Save and restore rules by registered name, preserving order, denials, delegation modes and reviewer requirements.

@@ -4,18 +4,20 @@ import dream_access.{
   type Action, type Actor, type AudienceAccess, type Principal,
   type ReaderAccess, type ReviewPolicyRef, type RuleFault, type RuleNames,
   type Rules, type Verdict, Action, Actor, AllRows, Allow, AmbiguousReference,
-  AnsweredBy, AsItself, Ask, AsksFirst, ByPolicy, CodeOnlyCondition, Deny,
-  ForPerson, FullAccess, GrantId, Inherits, InvalidRuleJson, InvalidRuleShape,
-  MatcherName, NeedsRule, NoAccess, NoAudience, OperationName, Outstanding,
-  OwnAccess, OwnedRows, Principal, Queryable, RequiresItem, ReviewPolicyRef,
-  SharedAccess, StandingInFor, UnknownApproval, UnknownEffect, UnknownMode,
-  UnknownReference, UnregisteredPolicy, UnregisteredValue, add_approval,
+  AnsweredBy, AsItself, Ask, AsksFirst, AuditRecord, ByPolicy, CodeOnlyCondition,
+  Combined, DefaultReview, Deny, ForPerson, FullAccess, GrantId, Inherits,
+  InvalidRuleJson, InvalidRuleShape, InvalidScope, MatchedRule, MatcherName,
+  NeedsRule, NoAccess, NoAudience, OperationName, Outstanding, OwnAccess,
+  OwnedRows, Principal, Queryable, RequiresItem, ReviewPolicyRef, SharedAccess,
+  StandingInFor, UnknownApproval, UnknownEffect, UnknownMode, UnknownReference,
+  Unmatched, UnregisteredPolicy, UnregisteredValue, add_approval,
   add_review_policy, allow, anyone, ask, authorize_access, authorize_action,
-  authorize_audience, create_any_agent_matcher, create_review_requirement,
-  create_rule_names, deny, deserialize_rules, directly, get_agent_default,
-  itself, owner, permission, role, rules, serialize_rules, set_agent_default,
-  through, validate_access, when,
+  authorize_audience, authorize_with_audit, create_any_agent_matcher,
+  create_review_requirement, create_rule_names, deny, deserialize_rules,
+  directly, get_agent_default, itself, owner, permission, role, rules,
+  serialize_rules, set_agent_default, through, validate_access, when,
 }
+import dream_access/testing_test
 import dream_errors.{type Error, Invalid}
 import dream_test/coverage.{json_path, minimum_percent, show_missing}
 import dream_test/matchers.{be_equal, or_fail_with, should}
@@ -29,6 +31,7 @@ import gleam/list.{all, any, contains, fold}
 import gleam/option.{None, Some}
 import gleam/result.{map, try}
 import snippets/audience.{audience}
+import snippets/audit.{audit}
 import snippets/basic.{basic}
 import snippets/condition.{condition}
 import snippets/delegation.{delegation}
@@ -61,6 +64,8 @@ pub fn main() {
     saved_tests(),
     audience_tests(),
     version_tests(),
+    audit_tests(),
+    testing_test.tests(),
   ])
   |> results_reporters([bdd.new()])
   |> runner.coverage(
@@ -3757,4 +3762,343 @@ fn restore_versions(
   use restored <- try(deserialize_rules(stored, using: reader))
   let actor = Actor(ForPerson(Principal("lee", "lab", ["editor"])), [])
   Ok(authorize_action(restored, actor, Action(Read, "lab", None)))
+}
+
+fn audit_tests() -> TestSuite {
+  describe("Audit evidence", [
+    it("identify the exact grant in the guide", fn() {
+      // Arrange
+      let actor = Actor(ForPerson(Principal("lee", "lab", ["reviewer"])), [])
+
+      // Act
+      let actual = audit()
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(AuditRecord(
+        actor,
+        Action("read", "lab", None),
+        Allow,
+        MatchedRule(0, role("reviewer"), []),
+      ))
+      |> or_fail_with(
+        "Expected the operation to identify the exact grant in the guide",
+      )
+    }),
+    it("record the winning denial even under a newer grant", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> deny(role("editor"), to: permission(Read))
+        |> allow(anyone(), to: permission(Read))
+      let person = Principal("lee", "lab", ["editor"])
+      let actor = Actor(ForPerson(person), [])
+      let action = Action(Read, "lab", Some("lee"))
+
+      // Act
+      let actual = authorize_with_audit(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(AuditRecord(
+        actor,
+        action,
+        Deny("An explicit deny rule applies."),
+        MatchedRule(1, role("editor"), []),
+      ))
+      |> or_fail_with(
+        "Expected the operation to record the winning denial even under a newer grant",
+      )
+    }),
+    it("record the exact reviewer rule alongside a weaker grant", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(
+          anyone(),
+          to: add_approval(permission(Read), ask(answered_by: role("reviewer"))),
+        )
+        |> allow(anyone(), to: permission(Read))
+      let person = Principal("lee", "lab", ["editor"])
+      let actor = Actor(ForPerson(person), [])
+      let action = Action(Read, "lab", Some("lee"))
+
+      // Act
+      let actual = authorize_with_audit(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(AuditRecord(
+        actor,
+        action,
+        Ask(AnsweredBy(role("reviewer"))),
+        MatchedRule(1, anyone(), []),
+      ))
+      |> or_fail_with(
+        "Expected the operation to record the exact reviewer rule alongside a weaker grant",
+      )
+    }),
+    it("record both outstanding approvals in decision order", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(
+          anyone(),
+          to: add_approval(permission(Read), ask(answered_by: role("reviewer"))),
+        )
+        |> allow(
+          role("editor"),
+          to: add_approval(permission(Read), ask(answered_by: owner())),
+        )
+      let person = Principal("lee", "lab", ["editor"])
+      let actor = Actor(ForPerson(person), [])
+      let action = Action(Read, "lab", Some("lee"))
+
+      // Act
+      let actual = authorize_with_audit(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(AuditRecord(
+        actor,
+        action,
+        Ask(Outstanding(AnsweredBy(role("reviewer")), AnsweredBy(owner()))),
+        Combined(
+          MatchedRule(1, anyone(), []),
+          MatchedRule(0, role("editor"), []),
+        ),
+      ))
+      |> or_fail_with(
+        "Expected the operation to record both outstanding approvals in decision order",
+      )
+    }),
+    it("distinguish a scope refusal from an unmatched rule", fn() {
+      // Arrange
+      let policy = rules() |> allow(anyone(), to: permission(Read))
+      let person = Principal("lee", "lab", ["editor"])
+      let actor = Actor(ForPerson(person), [])
+      let action = Action(Read, "other", Some("lee"))
+
+      // Act
+      let actual = authorize_with_audit(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(AuditRecord(
+        actor,
+        action,
+        Deny("Supply current authority for this organization."),
+        InvalidScope,
+      ))
+      |> or_fail_with(
+        "Expected the operation to distinguish a scope refusal from an unmatched rule",
+      )
+    }),
+    it("identify an unmatched person", fn() {
+      // Arrange
+      let policy = rules()
+      let person = Principal("lee", "lab", ["editor"])
+      let actor = Actor(ForPerson(person), [])
+      let action = Action(Read, "lab", Some("lee"))
+
+      // Act
+      let actual = authorize_with_audit(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(AuditRecord(
+        actor,
+        action,
+        Deny("Add an allow rule for this authority and operation."),
+        Unmatched([]),
+      ))
+      |> or_fail_with("Expected the operation to identify an unmatched person")
+    }),
+    it("preserve the full path when an intermediary lacks a grant", fn() {
+      // Arrange
+      let policy = rules() |> allow(role("editor"), to: permission(Read))
+      let person = Principal("lee", "lab", ["editor"])
+      let actor = Actor(ForPerson(person), ["first", "last"])
+      let action = Action(Read, "lab", Some("lee"))
+
+      // Act
+      let actual = authorize_with_audit(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(AuditRecord(
+        actor,
+        action,
+        Deny("Add an allow rule with through for this agent and operation."),
+        Unmatched(["first"]),
+      ))
+      |> or_fail_with(
+        "Expected the operation to preserve the full path when an intermediary lacks a grant",
+      )
+    }),
+    it("keep the named delegation rule distinct from the personal grant", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(role("editor"), to: permission(Read))
+        |> allow(through(anyone(), "bot"), to: permission(Read))
+      let person = Principal("lee", "lab", ["editor"])
+      let actor = Actor(ForPerson(person), ["bot"])
+      let action = Action(Read, "lab", Some("lee"))
+
+      // Act
+      let actual = authorize_with_audit(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(AuditRecord(
+        actor,
+        action,
+        Allow,
+        MatchedRule(0, through(anyone(), "bot"), ["bot"]),
+      ))
+      |> or_fail_with(
+        "Expected the operation to keep the named delegation rule distinct from the personal grant",
+      )
+    }),
+    it("retain the stand-in grant and inherited owner matcher", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(owner(), to: permission(Read))
+        |> set_agent_default(Inherits)
+      let person = Principal("lee", "lab", ["editor"])
+      let actor = Actor(StandingInFor(person, GrantId("valid")), ["bot"])
+      let action = Action(Read, "lab", Some("lee"))
+
+      // Act
+      let actual = authorize_with_audit(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(AuditRecord(
+        actor,
+        action,
+        Allow,
+        MatchedRule(0, owner(), ["bot"]),
+      ))
+      |> or_fail_with(
+        "Expected the operation to retain the stand-in grant and inherited owner matcher",
+      )
+    }),
+    it("distinguish fallback review from a matched rule", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(role("editor"), to: permission(Read))
+        |> set_agent_default(AsksFirst(role("reviewer")))
+      let person = Principal("lee", "lab", ["editor"])
+      let actor = Actor(ForPerson(person), ["bot"])
+      let action = Action(Read, "lab", Some("lee"))
+
+      // Act
+      let actual = authorize_with_audit(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(AuditRecord(
+        actor,
+        action,
+        Ask(AnsweredBy(role("reviewer"))),
+        DefaultReview(role("reviewer"), ["bot"]),
+      ))
+      |> or_fail_with(
+        "Expected the operation to distinguish fallback review from a matched rule",
+      )
+    }),
+    it(
+      "record a principal refusal even when a named agent has permission",
+      fn() {
+        // Arrange
+        let policy =
+          rules()
+          |> deny(anyone(), to: permission(Read))
+          |> allow(through(anyone(), "bot"), to: permission(Read))
+        let person = Principal("lee", "lab", ["editor"])
+        let actor = Actor(ForPerson(person), ["bot"])
+        let action = Action(Read, "lab", Some("lee"))
+
+        // Act
+        let actual = authorize_with_audit(policy, actor, action)
+
+        // Assert
+        actual
+        |> should
+        |> be_equal(AuditRecord(
+          actor,
+          action,
+          Deny("An explicit deny rule applies."),
+          MatchedRule(1, anyone(), []),
+        ))
+        |> or_fail_with(
+          "Expected the operation to record a principal refusal even when a named agent has permission",
+        )
+      },
+    ),
+    it("preserve the source matcher of a path-sensitive personal refusal", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(anyone(), to: permission(Read))
+        |> set_agent_default(Inherits)
+        |> deny(anyone(), to: when(permission(Read), is_guest))
+      let person = Principal("lee", "lab", ["editor"])
+      let actor = Actor(ForPerson(person), ["guest"])
+      let action = Action(Read, "lab", Some("lee"))
+
+      // Act
+      let actual = authorize_with_audit(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(AuditRecord(
+        actor,
+        action,
+        Deny("An explicit deny rule applies."),
+        MatchedRule(0, anyone(), ["guest"]),
+      ))
+      |> or_fail_with(
+        "Expected the operation to preserve the source matcher of a path-sensitive personal refusal",
+      )
+    }),
+    it("keep the sponsors of a self-authorized agent", fn() {
+      // Arrange
+      let policy = rules() |> allow(itself("worker"), to: permission(Read))
+      let person = Principal("lee", "lab", ["editor"])
+      let actor = Actor(AsItself("worker", "lab", [person]), [])
+      let action = Action(Read, "lab", Some("lee"))
+
+      // Act
+      let actual = authorize_with_audit(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(AuditRecord(
+        actor,
+        action,
+        Allow,
+        MatchedRule(0, itself("worker"), []),
+      ))
+      |> or_fail_with(
+        "Expected the operation to keep the sponsors of a self-authorized agent",
+      )
+    }),
+  ])
 }

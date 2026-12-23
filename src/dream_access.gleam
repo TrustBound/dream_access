@@ -13,7 +13,7 @@ import gleam/json.{
   preprocessed_array, string, to_string,
 }
 import gleam/list.{
-  all, any, append, contains, fold, last, sort, try_fold, try_map,
+  all, any, append, contains, index_fold, last, sort, try_fold, try_map,
 }
 import gleam/option.{type Option, None, Some}
 import gleam/result.{map, map_error, try}
@@ -202,6 +202,36 @@ type Names(value) {
   )
 }
 
+/// The decisive source in a snapshot of the rules. Keep the snapshot
+/// identity alongside the record when persisting an authorization check.
+pub type Basis {
+  /// Position is zero-based in the saved entries, newest rule first.
+  MatchedRule(position: Int, matcher: Matcher, through: List(String))
+  /// The delegation mode added review for this link.
+  DefaultReview(reviewer: Matcher, through: List(String))
+  /// No rule allowed this path.
+  Unmatched(through: List(String))
+  /// The actor was outside the scope of the action.
+  InvalidScope
+  /// Both review requirements contribute to the final verdict.
+  Combined(first: Basis, second: Basis)
+}
+
+/// Private evidence for a single check. The application owns its audit sink.
+pub type AuditRecord(operation) {
+  /// The actor includes the complete path even if an earlier link refused.
+  AuditRecord(
+    actor: Actor,
+    action: Action(operation),
+    verdict: Verdict,
+    basis: Basis,
+  )
+}
+
+type Decision {
+  Decision(verdict: Verdict, basis: Basis)
+}
+
 type ReaderDenial {
   ReaderDenial(reason: String)
 }
@@ -216,7 +246,7 @@ type Effect {
 }
 
 type Check(operation) {
-  Check(actor: Actor, action: Action(operation), result: Option(Verdict))
+  Check(actor: Actor, action: Action(operation), result: Option(Decision))
 }
 
 /// Begin with an empty list. Missing permission always refuses the action.
@@ -748,10 +778,36 @@ pub fn authorize_action(
   actor: Actor,
   action: Action(operation),
 ) -> Verdict {
-  case is_scoped(actor, action.organization) {
-    False -> Deny("Supply current authority for this organization.")
-    True -> authorize_path(rules, actor, action)
-  }
+  let decision = authorize_scoped(rules, actor, action)
+  decision.verdict
+}
+
+/// Return the checked verdict with the rule evidence from the same evaluation.
+/// Persist the record only in an authorized sink. No condition is replayed
+/// to reconstruct the winning rule.
+///
+/// ### Retain the deciding rule <a href="https://github.com/TrustBound/dream_access/blob/1.0.0/test/snippets/audit.gleam"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a>
+///
+/// ```gleam
+/// import dream_access.{
+///   type AuditRecord, Action, Actor, ForPerson, Principal, allow,
+///   authorize_with_audit, permission, role, rules,
+/// }
+/// import gleam/option.{None}
+///
+/// pub fn audit() -> AuditRecord(String) {
+///   let policy = rules() |> allow(role("reviewer"), to: permission("read"))
+///   let actor = Actor(ForPerson(Principal("lee", "lab", ["reviewer"])), [])
+///   authorize_with_audit(policy, actor, Action("read", "lab", None))
+/// }
+/// ```
+pub fn authorize_with_audit(
+  rules: Rules(operation),
+  actor: Actor,
+  action: Action(operation),
+) -> AuditRecord(operation) {
+  let decision = authorize_scoped(rules, actor, action)
+  AuditRecord(actor, action, decision.verdict, decision.basis)
 }
 
 /// Check an operation at rule loading time without evaluating callbacks.
@@ -1173,11 +1229,26 @@ fn is_member(person: Principal, organization: String) -> Bool {
   person.organization == organization
 }
 
+fn authorize_scoped(
+  rules: Rules(operation),
+  actor: Actor,
+  action: Action(operation),
+) -> Decision {
+  case is_scoped(actor, action.organization) {
+    False ->
+      Decision(
+        Deny("Supply current authority for this organization."),
+        InvalidScope,
+      )
+    True -> authorize_path(rules, actor, action)
+  }
+}
+
 fn authorize_path(
   rules: Rules(operation),
   actor: Actor,
   action: Action(operation),
-) -> Verdict {
+) -> Decision {
   case actor.authority, actor.through {
     AsItself(_, _, _), _ -> authorize_one(rules, actor, action)
     _, [] -> authorize_one(rules, actor, action)
@@ -1192,7 +1263,7 @@ fn authorize_delegation(
   actor: Actor,
   person: Principal,
   action: Action(operation),
-) -> Verdict {
+) -> Decision {
   let direct = authorize_one(rules, Actor(ForPerson(person), []), action)
   authorize_links(
     actor.through,
@@ -1206,12 +1277,12 @@ fn authorize_delegation(
 fn authorize_links(
   remaining: List(String),
   previous: Actor,
-  decision: Verdict,
+  decision: Decision,
   rules: Rules(operation),
   action: Action(operation),
-) -> Verdict {
+) -> Decision {
   case decision, remaining {
-    Deny(_), _ -> decision
+    Decision(Deny(_), _), _ -> decision
     _, [] -> decision
     _, [name, ..rest] ->
       authorize_link(
@@ -1227,10 +1298,10 @@ fn authorize_links(
 fn authorize_link(
   current: Actor,
   rest: List(String),
-  previous: Verdict,
+  previous: Decision,
   rules: Rules(operation),
   action: Action(operation),
-) -> Verdict {
+) -> Decision {
   let decision = authorize_agent(rules, current, action, previous)
   authorize_links(
     rest,
@@ -1247,9 +1318,9 @@ fn authorize_agent(
   rules: Rules(operation),
   actor: Actor,
   action: Action(operation),
-  previous: Verdict,
-) -> Verdict {
-  let check = fold(rules.entries, Check(actor, action, None), apply_entry)
+  previous: Decision,
+) -> Decision {
+  let check = index_fold(rules.entries, Check(actor, action, None), apply_entry)
   case check.result {
     Some(verdict) -> apply_restrictions(rules.entries, check, previous, verdict)
     None -> authorize_fallback(rules, check, previous)
@@ -1261,24 +1332,39 @@ fn authorize_agent(
 fn apply_restrictions(
   entries: List(Entry(operation)),
   check: Check(operation),
-  previous: Verdict,
-  explicit: Verdict,
-) -> Verdict {
-  let personal = fold(entries, Check(..check, result: None), apply_personal)
+  previous: Decision,
+  explicit: Decision,
+) -> Decision {
+  let personal =
+    index_fold(entries, Check(..check, result: None), apply_personal)
   case personal.result {
     None -> explicit
     Some(result) ->
-      apply_verdict(explicit, omit_repeated_review(result, previous))
+      apply_personal_restriction(
+        explicit,
+        omit_repeated_review(result, previous),
+      )
+  }
+}
+
+// An inherited allow cannot replace the evidence for a named grant.
+fn apply_personal_restriction(
+  explicit: Decision,
+  personal: Decision,
+) -> Decision {
+  case personal.verdict {
+    Allow -> explicit
+    _ -> apply_verdict(explicit, personal)
   }
 }
 
 fn authorize_fallback(
   rules: Rules(operation),
   check: Check(operation),
-  previous: Verdict,
-) -> Verdict {
+  previous: Decision,
+) -> Decision {
   case rules.agent_default {
-    NeedsRule -> get_verdict(None, check.actor.through)
+    NeedsRule -> get_decision(None, check.actor.through)
     mode -> authorize_unnamed(rules.entries, check, mode, previous)
   }
 }
@@ -1287,13 +1373,14 @@ fn authorize_unnamed(
   entries: List(Entry(operation)),
   check: Check(operation),
   mode: AgentDefault,
-  previous: Verdict,
-) -> Verdict {
+  previous: Decision,
+) -> Decision {
   // A named grant that failed its subject or condition cannot be replaced
   // by a broader default. A denial still only applies when it matches.
   case any(entries, has_agent_permission(_, check)) {
-    True -> get_verdict(None, check.actor.through)
-    False -> apply_mode(mode, fold(entries, check, apply_personal), previous)
+    True -> get_decision(None, check.actor.through)
+    False ->
+      apply_mode(mode, index_fold(entries, check, apply_personal), previous)
   }
 }
 
@@ -1320,10 +1407,11 @@ fn match_scope(check: Check(operation), entry: Entry(operation)) -> Bool {
 fn apply_personal(
   check: Check(operation),
   entry: Entry(operation),
+  index: Int,
 ) -> Check(operation) {
   case entry.matcher {
     Anyone | Owner | Role(_) ->
-      apply_entry(check, Entry(..entry, matcher: ThroughAny(entry.matcher)))
+      apply_matcher(check, entry, index, ThroughAny(entry.matcher))
     _ -> check
   }
 }
@@ -1331,24 +1419,27 @@ fn apply_personal(
 fn apply_mode(
   mode: AgentDefault,
   check: Check(operation),
-  previous: Verdict,
-) -> Verdict {
+  previous: Decision,
+) -> Decision {
   case check.result, mode {
-    None, _ -> get_verdict(None, check.actor.through)
-    Some(Deny(reason)), _ -> Deny(reason)
+    None, _ -> get_decision(None, check.actor.through)
+    Some(Decision(Deny(_), _) as refusal), _ -> refusal
     Some(personal), AsksFirst(reviewer) ->
       apply_verdict(
         omit_repeated_review(personal, previous),
-        Ask(AnsweredBy(reviewer)),
+        Decision(
+          Ask(AnsweredBy(reviewer)),
+          DefaultReview(reviewer, check.actor.through),
+        ),
       )
     Some(personal), _ -> omit_repeated_review(personal, previous)
   }
 }
 
 // The caller already carries the principal's review forward.
-fn omit_repeated_review(personal: Verdict, previous: Verdict) -> Verdict {
-  case personal == previous {
-    True -> Allow
+fn omit_repeated_review(personal: Decision, previous: Decision) -> Decision {
+  case personal.verdict == previous.verdict {
+    True -> Decision(Allow, personal.basis)
     False -> personal
   }
 }
@@ -1357,38 +1448,59 @@ fn authorize_one(
   rules: Rules(operation),
   actor: Actor,
   action: Action(operation),
-) -> Verdict {
-  let check = fold(rules.entries, Check(actor, action, None), apply_entry)
-  get_verdict(check.result, actor.through)
+) -> Decision {
+  let check = index_fold(rules.entries, Check(actor, action, None), apply_entry)
+  get_decision(check.result, actor.through)
 }
 
-fn get_verdict(result: Option(Verdict), path: List(String)) -> Verdict {
+fn get_decision(result: Option(Decision), path: List(String)) -> Decision {
   case result, path {
     Some(verdict), _ -> verdict
-    None, [] -> Deny("Add an allow rule for this authority and operation.")
+    None, [] ->
+      Decision(
+        Deny("Add an allow rule for this authority and operation."),
+        Unmatched([]),
+      )
     None, _ ->
-      Deny("Add an allow rule with through for this agent and operation.")
+      Decision(
+        Deny("Add an allow rule with through for this agent and operation."),
+        Unmatched(path),
+      )
   }
 }
 
 fn apply_entry(
   check: Check(operation),
   entry: Entry(operation),
+  index: Int,
 ) -> Check(operation) {
-  case match_scope(check, entry) {
+  apply_matcher(check, entry, index, entry.matcher)
+}
+
+fn apply_matcher(
+  check: Check(operation),
+  entry: Entry(operation),
+  index: Int,
+  matcher: Matcher,
+) -> Check(operation) {
+  case match_scope(check, Entry(..entry, matcher: matcher)) {
     False -> check
-    True -> apply_conditions(check, entry)
+    True -> apply_conditions(check, entry, index)
   }
 }
 
 fn apply_conditions(
   check: Check(operation),
   entry: Entry(operation),
+  index: Int,
 ) -> Check(operation) {
   case all(entry.permission.conditions, match_condition(_, check)) {
     False -> check
-    True ->
-      Check(..check, result: Some(apply_entry_verdict(check.result, entry)))
+    True -> {
+      let basis = MatchedRule(index, entry.matcher, check.actor.through)
+      let decision = apply_entry_verdict(check.result, entry, basis)
+      Check(..check, result: Some(decision))
+    }
   }
 }
 
@@ -1400,10 +1512,12 @@ fn add_requirement(previous: Option(Approval), next: Approval) -> Approval {
 }
 
 fn apply_entry_verdict(
-  previous: Option(Verdict),
+  previous: Option(Decision),
   entry: Entry(operation),
-) -> Verdict {
-  let current = effect_to_verdict(entry.effect, entry.permission.approval)
+  basis: Basis,
+) -> Decision {
+  let current =
+    Decision(effect_to_verdict(entry.effect, entry.permission.approval), basis)
   case previous {
     None -> current
     Some(verdict) -> apply_verdict(current, verdict)
@@ -1418,11 +1532,15 @@ fn effect_to_verdict(effect: Effect, approval: Option(Approval)) -> Verdict {
   }
 }
 
-fn apply_verdict(first: Verdict, second: Verdict) -> Verdict {
-  case first, second {
+fn apply_verdict(first: Decision, second: Decision) -> Decision {
+  case first.verdict, second.verdict {
     Deny(_), _ -> first
     _, Deny(_) -> second
-    Ask(left), Ask(right) -> Ask(Outstanding(left, right))
+    Ask(left), Ask(right) ->
+      Decision(
+        Ask(Outstanding(left, right)),
+        Combined(first.basis, second.basis),
+      )
     Ask(_), Allow -> first
     Allow, _ -> second
   }

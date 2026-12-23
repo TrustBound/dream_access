@@ -293,3 +293,37 @@ pub fn versions() -> Result(Verdict, Error(RuleFault)) {
   Ok(authorize_action(restored, actor, Action("purchase", "lab", None)))
 }
 ```
+
+Use authorize_with_audit instead of a separate verdict check when recording evidence. Keep the full record private and store the policy snapshot identity alongside it. MatchedRule positions follow the newest-first order of saved entries. The actor path can extend beyond the deciding link. Combined records preserve both review sources. For tests, pass only the comparison to the reporter. Equal summaries in a Different result mean the private values differed.
+
+### Retain the deciding rule <a href="https://github.com/TrustBound/dream_access/blob/1.0.0/test/snippets/audit.gleam"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a>
+
+```gleam
+import dream_access.{
+  type AuditRecord, Action, Actor, ForPerson, Principal, allow,
+  authorize_with_audit, permission, role, rules,
+}
+import gleam/option.{None}
+
+pub fn audit() -> AuditRecord(String) {
+  let policy = rules() |> allow(role("reviewer"), to: permission("read"))
+  let actor = Actor(ForPerson(Principal("lee", "lab", ["reviewer"])), [])
+  authorize_with_audit(policy, actor, Action("read", "lab", None))
+}
+```
+
+### Compare private decisions safely <a href="https://github.com/TrustBound/dream_access/blob/1.0.0/test/snippets/comparisons.gleam"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a>
+
+```gleam
+import dream_access.{type AuditRecord, Allow, MatchedRule, role}
+import dream_access/testing.{type Comparison, match_basis, match_verdict}
+
+pub fn comparisons(
+  record: AuditRecord(operation),
+) -> #(Comparison, Comparison) {
+  #(
+    match_verdict(record.verdict, Allow),
+    match_basis(record.basis, MatchedRule(0, role("reviewer"), [])),
+  )
+}
+```
