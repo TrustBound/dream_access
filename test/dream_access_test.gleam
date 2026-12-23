@@ -2,18 +2,19 @@
 
 import dream_access.{
   type Action, type Actor, type AudienceAccess, type Principal,
-  type ReaderAccess, type RuleFault, type RuleNames, type Rules, Action, Actor,
-  AllRows, Allow, AmbiguousReference, AnsweredBy, AsItself, Ask, AsksFirst,
-  ByPolicy, CodeOnlyCondition, Deny, ForPerson, FullAccess, GrantId, Inherits,
-  InvalidRuleJson, InvalidRuleShape, MatcherName, NeedsRule, NoAccess,
-  NoAudience, OperationName, Outstanding, OwnAccess, OwnedRows, Principal,
-  Queryable, RequiresItem, ReviewPolicyRef, SharedAccess, StandingInFor,
-  UnknownApproval, UnknownEffect, UnknownMode, UnknownReference,
-  UnregisteredValue, add_approval, allow, anyone, ask, authorize_access,
-  authorize_action, authorize_audience, create_any_agent_matcher,
-  create_review_requirement, create_rule_names, deny, deserialize_rules,
-  directly, get_agent_default, itself, owner, permission, role, rules,
-  serialize_rules, set_agent_default, through, validate_access, when,
+  type ReaderAccess, type ReviewPolicyRef, type RuleFault, type RuleNames,
+  type Rules, type Verdict, Action, Actor, AllRows, Allow, AmbiguousReference,
+  AnsweredBy, AsItself, Ask, AsksFirst, ByPolicy, CodeOnlyCondition, Deny,
+  ForPerson, FullAccess, GrantId, Inherits, InvalidRuleJson, InvalidRuleShape,
+  MatcherName, NeedsRule, NoAccess, NoAudience, OperationName, Outstanding,
+  OwnAccess, OwnedRows, Principal, Queryable, RequiresItem, ReviewPolicyRef,
+  SharedAccess, StandingInFor, UnknownApproval, UnknownEffect, UnknownMode,
+  UnknownReference, UnregisteredPolicy, UnregisteredValue, add_approval,
+  add_review_policy, allow, anyone, ask, authorize_access, authorize_action,
+  authorize_audience, create_any_agent_matcher, create_review_requirement,
+  create_rule_names, deny, deserialize_rules, directly, get_agent_default,
+  itself, owner, permission, role, rules, serialize_rules, set_agent_default,
+  through, validate_access, when,
 }
 import dream_errors.{type Error, Invalid}
 import dream_test/coverage.{json_path, minimum_percent, show_missing}
@@ -24,7 +25,7 @@ import dream_test/suite.{type TestSuite}
 import dream_test/unit.{describe, it}
 import gleam/dynamic/decode.{DecodeError}
 import gleam/json.{UnableToDecode, UnexpectedEndOfInput}
-import gleam/list.{all, any, contains}
+import gleam/list.{all, any, contains, fold}
 import gleam/option.{None, Some}
 import gleam/result.{map, try}
 import snippets/audience.{audience}
@@ -39,6 +40,7 @@ import snippets/review.{review}
 import snippets/saved.{saved}
 import snippets/scope.{scope}
 import snippets/self.{self}
+import snippets/versions.{versions}
 
 type Visibility {
   Visible
@@ -58,6 +60,7 @@ pub fn main() {
     access_tests(),
     saved_tests(),
     audience_tests(),
+    version_tests(),
   ])
   |> results_reporters([bdd.new()])
   |> runner.coverage(
@@ -2724,7 +2727,10 @@ fn saved_tests() -> TestSuite {
       actual
       |> should
       |> be_equal(
-        Error(Invalid("Invalid saved authorization rules", UnknownApproval)),
+        Error(Invalid(
+          "Invalid saved authorization rules",
+          UnregisteredPolicy(ReviewPolicyRef("p", "v")),
+        )),
       )
       |> or_fail_with(
         "Expected the operation to refuse to save an unregistered review policy",
@@ -3509,4 +3515,246 @@ fn match_ownership(
     AllRows(_) -> True
     OwnedRows(_) -> person.id == owner
   }
+}
+
+fn version_tests() -> TestSuite {
+  describe("Versioned policy references", [
+    it("restore the exact policy from the guide", fn() {
+      // Act
+      let actual = versions()
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Ok(Ask(ByPolicy(ReviewPolicyRef("purchase", "spring")))))
+      |> or_fail_with(
+        "Expected the operation to restore the exact policy from the guide",
+      )
+    }),
+    it("preserve registered versions beside a reviewer matcher", fn() {
+      // Arrange
+      let reference = ReviewPolicyRef("reviewer", "current")
+      let review = create_review_requirement(policy: reference)
+      let policy =
+        rules()
+        |> allow(
+          anyone(),
+          to: permission(Read)
+            |> add_approval(review)
+            |> add_approval(ask(answered_by: role("editor"))),
+        )
+
+      // Act
+      let actual = restore_versions(policy, [reference], [reference])
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(
+        Ok(Ask(Outstanding(ByPolicy(reference), AnsweredBy(role("editor"))))),
+      )
+      |> or_fail_with(
+        "Expected the operation to preserve registered versions beside a reviewer matcher",
+      )
+    }),
+    it("reject a retired version without falling back to a reviewer name", fn() {
+      // Arrange
+      let reference = ReviewPolicyRef("reviewer", "current")
+      let review = create_review_requirement(policy: reference)
+      let policy =
+        rules() |> allow(anyone(), to: permission(Read) |> add_approval(review))
+
+      // Act
+      let actual = restore_versions(policy, [reference], [])
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(
+        Error(Invalid(
+          "Invalid saved authorization rules",
+          UnregisteredPolicy(reference),
+        )),
+      )
+      |> or_fail_with(
+        "Expected the operation to reject a retired version without falling back to a reviewer name",
+      )
+    }),
+    it("reject the same policy with a different version", fn() {
+      // Arrange
+      let reference = ReviewPolicyRef("reviewer", "current")
+      let review = create_review_requirement(policy: reference)
+      let policy =
+        rules() |> allow(anyone(), to: permission(Read) |> add_approval(review))
+
+      // Act
+      let actual =
+        restore_versions(policy, [reference], [
+          ReviewPolicyRef("reviewer", "next"),
+        ])
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(
+        Error(Invalid(
+          "Invalid saved authorization rules",
+          UnregisteredPolicy(reference),
+        )),
+      )
+      |> or_fail_with(
+        "Expected the operation to reject the same policy with a different version",
+      )
+    }),
+    it("reject a different policy with the same version", fn() {
+      // Arrange
+      let reference = ReviewPolicyRef("reviewer", "current")
+      let review = create_review_requirement(policy: reference)
+      let policy =
+        rules() |> allow(anyone(), to: permission(Read) |> add_approval(review))
+
+      // Act
+      let actual =
+        restore_versions(policy, [reference], [
+          ReviewPolicyRef("other", "current"),
+        ])
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(
+        Error(Invalid(
+          "Invalid saved authorization rules",
+          UnregisteredPolicy(reference),
+        )),
+      )
+      |> or_fail_with(
+        "Expected the operation to reject a different policy with the same version",
+      )
+    }),
+    it("preserve the saved version when two are available", fn() {
+      // Arrange
+      let reference = ReviewPolicyRef("reviewer", "current")
+      let review = create_review_requirement(policy: reference)
+      let policy =
+        rules() |> allow(anyone(), to: permission(Read) |> add_approval(review))
+
+      // Act
+      let actual =
+        restore_versions(policy, [reference], [
+          ReviewPolicyRef("reviewer", "next"),
+          reference,
+        ])
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Ok(Ask(ByPolicy(reference))))
+      |> or_fail_with(
+        "Expected the operation to preserve the saved version when two are available",
+      )
+    }),
+    it(
+      "reject a retired nested policy even alongside a matching reviewer",
+      fn() {
+        // Arrange
+        let reference = ReviewPolicyRef("reviewer", "current")
+        let review = create_review_requirement(policy: reference)
+        let policy =
+          rules()
+          |> allow(
+            anyone(),
+            to: permission(Read)
+              |> add_approval(ask(answered_by: role("editor")))
+              |> add_approval(review),
+          )
+
+        // Act
+        let actual = restore_versions(policy, [reference], [])
+
+        // Assert
+        actual
+        |> should
+        |> be_equal(
+          Error(Invalid(
+            "Invalid saved authorization rules",
+            UnregisteredPolicy(reference),
+          )),
+        )
+        |> or_fail_with(
+          "Expected the operation to reject a retired nested policy even alongside a matching reviewer",
+        )
+      },
+    ),
+    it("keep a denial alongside a registered policy", fn() {
+      // Arrange
+      let reference = ReviewPolicyRef("reviewer", "current")
+      let review = create_review_requirement(policy: reference)
+      let policy =
+        rules()
+        |> allow(anyone(), to: permission(Read) |> add_approval(review))
+        |> deny(anyone(), to: permission(Read))
+
+      // Act
+      let actual = restore_versions(policy, [reference], [reference])
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Ok(Deny("An explicit deny rule applies.")))
+      |> or_fail_with(
+        "Expected the operation to keep a denial alongside a registered policy",
+      )
+    }),
+    it("reject a policy without a version", fn() {
+      // Arrange
+      let input =
+        "{\"mode\":{\"type\":\"inherits\"},\"entries\":[{\"matcher\":\"any\",\"operation\":\"read\",\"conditions\":[],\"effect\":\"allow\",\"approval\":{\"policy\":\"reviewer\"}}]}"
+
+      // Act
+      let actual = load(input)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(
+        Error(Invalid("Invalid saved authorization rules", UnknownApproval)),
+      )
+      |> or_fail_with(
+        "Expected the operation to reject a policy without a version",
+      )
+    }),
+    it("reject an ambiguous policy and matcher object", fn() {
+      // Arrange
+      let input =
+        "{\"mode\":{\"type\":\"inherits\"},\"entries\":[{\"matcher\":\"any\",\"operation\":\"read\",\"conditions\":[],\"effect\":\"allow\",\"approval\":{\"policy\":\"reviewer\",\"version\":\"current\",\"reviewer\":\"editor\"}}]}"
+
+      // Act
+      let actual = load(input)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(
+        Error(Invalid("Invalid saved authorization rules", UnknownApproval)),
+      )
+      |> or_fail_with(
+        "Expected the operation to reject an ambiguous policy and matcher object",
+      )
+    }),
+  ])
+}
+
+fn restore_versions(
+  policy: Rules(Operation),
+  saving: List(ReviewPolicyRef),
+  loading: List(ReviewPolicyRef),
+) -> Result(Verdict, Error(RuleFault)) {
+  use names <- try(registry())
+  let writer = fold(saving, names, add_review_policy)
+  let reader = fold(loading, names, add_review_policy)
+  use stored <- try(serialize_rules(policy, using: writer))
+  use restored <- try(deserialize_rules(stored, using: reader))
+  let actor = Actor(ForPerson(Principal("lee", "lab", ["editor"])), [])
+  Ok(authorize_action(restored, actor, Action(Read, "lab", None)))
 }

@@ -17,6 +17,7 @@ import gleam/list.{
 }
 import gleam/option.{type Option, None, Some}
 import gleam/result.{map, map_error, try}
+import gleam/set.{type Set}
 import gleam/string.{compare}
 
 /// The authenticated person and their current organization membership.
@@ -154,7 +155,11 @@ pub type AudienceAccess {
 /// continue to identify the same operation or entire matcher across loads.
 pub opaque type RuleNames(operation) {
   /// Hold both directions so a save and a load use the same bindings.
-  RuleNames(operations: Names(operation), matchers: Names(Matcher))
+  RuleNames(
+    operations: Names(operation),
+    matchers: Names(Matcher),
+    policies: Set(ReviewPolicyRef),
+  )
 }
 
 /// Which registration the harness needs to inspect.
@@ -177,6 +182,8 @@ pub type RuleFault {
   UnknownMode
   /// An unsupported approval cannot be replaced by an ordinary allow.
   UnknownApproval
+  /// This exact policy and version are missing from the current registry.
+  UnregisteredPolicy(reference: ReviewPolicyRef)
   /// No registered value matches the stored name.
   UnknownReference(kind: ReferenceKind, name: String)
   /// The code contains an operation or matcher without a saved name.
@@ -844,7 +851,7 @@ pub fn create_rule_names(
   use subjects <- try(
     build_names(matchers, MatcherName) |> map_error(rule_fault_to_error),
   )
-  Ok(RuleNames(actions, subjects))
+  Ok(RuleNames(actions, subjects, set.new()))
 }
 
 /// Encode a rule set and its delegation mode by registered name. A callback
@@ -969,6 +976,48 @@ pub fn authorize_audience(
     RequiresItem(reason) -> NoAudience(reason)
     Queryable -> authorize_readers(rules, operation, accountable, readers)
   }
+}
+
+/// Register an exact review policy reference for saving and loading rules.
+/// Each version must be registered separately. The harness implements the
+/// review. A registered reference grants no permission by itself.
+///
+/// ### Load a versioned review requirement <a href="https://github.com/TrustBound/dream_access/blob/1.0.0/test/snippets/versions.gleam"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a>
+///
+/// ```gleam
+/// import dream_access.{
+///   type RuleFault, type Verdict, Action, Actor, ForPerson, Principal,
+///   ReviewPolicyRef, add_approval, add_review_policy, allow, anyone,
+///   authorize_action, create_review_requirement, create_rule_names,
+///   deserialize_rules, permission, rules, serialize_rules,
+/// }
+/// import dream_errors.{type Error}
+/// import gleam/option.{None}
+/// import gleam/result.{try}
+///
+/// pub fn versions() -> Result(Verdict, Error(RuleFault)) {
+///   let reference = ReviewPolicyRef("purchase", "spring")
+///   use registry <- try(
+///     create_rule_names(operations: [#("purchase", "purchase")], matchers: [
+///       #("member", anyone()),
+///     ]),
+///   )
+///   let names = registry |> add_review_policy(reference)
+///   let review = create_review_requirement(policy: reference)
+///   let policy =
+///     rules()
+///     |> allow(anyone(), to: permission("purchase") |> add_approval(review))
+///   use saved <- try(serialize_rules(policy, using: names))
+///   use restored <- try(deserialize_rules(saved, using: names))
+///   let actor = Actor(ForPerson(Principal("lee", "lab", [])), [])
+///   Ok(authorize_action(restored, actor, Action("purchase", "lab", None)))
+/// }
+/// ```
+pub fn add_review_policy(
+  names: RuleNames(operation),
+  reference: ReviewPolicyRef,
+) -> RuleNames(operation) {
+  RuleNames(..names, policies: set.insert(names.policies, reference))
 }
 
 fn authorize_readers(
@@ -1540,7 +1589,30 @@ fn approval_to_json(
   case approval {
     AnsweredBy(matcher) -> reviewer_to_json(matcher, names)
     Outstanding(first, second) -> requirements_to_json(first, second, names)
-    ByPolicy(_) -> Error(UnknownApproval)
+    ByPolicy(reference) -> policy_to_json(reference, names)
+  }
+}
+
+fn policy_to_json(
+  reference: ReviewPolicyRef,
+  names: RuleNames(operation),
+) -> Result(Json, RuleFault) {
+  use Nil <- try(validate_policy(reference, names))
+  Ok(
+    object([
+      #("policy", string(reference.id)),
+      #("version", string(reference.version)),
+    ]),
+  )
+}
+
+fn validate_policy(
+  reference: ReviewPolicyRef,
+  names: RuleNames(operation),
+) -> Result(Nil, RuleFault) {
+  case set.contains(names.policies, reference) {
+    True -> Ok(Nil)
+    False -> Error(UnregisteredPolicy(reference))
   }
 }
 
@@ -1712,6 +1784,7 @@ fn apply_approval_fields(
     ["reviewer"] ->
       parse_reference(data, "reviewer", names.matchers) |> map(AnsweredBy)
     ["first", "second"] -> parse_requirements(data, names)
+    ["policy", "version"] -> parse_policy(data, names)
     _ -> Error(UnknownApproval)
   }
 }
@@ -1725,4 +1798,15 @@ fn parse_requirements(
   use second <- try(parse_member(data, "second", dynamic))
   use right <- try(parse_approval(second, names))
   Ok(Outstanding(left, right))
+}
+
+fn parse_policy(
+  data: Dynamic,
+  names: RuleNames(operation),
+) -> Result(Approval, RuleFault) {
+  use id <- try(parse_member(data, "policy", text))
+  use version <- try(parse_member(data, "version", text))
+  let reference = ReviewPolicyRef(id, version)
+  use Nil <- try(validate_policy(reference, names))
+  Ok(ByPolicy(reference))
 }
