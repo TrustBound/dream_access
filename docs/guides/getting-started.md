@@ -353,3 +353,26 @@ pub fn identity(stored_id: Uuid) -> #(Matcher, Uuid) {
   #(through(anyone(), support), get_agent_id(support))
 }
 ```
+
+## Delegate to one registered agent
+
+Write `through(anyone(), key)` to keep the scope of a delegation visible during review. In the example, the first rule gives members personal permission. The second lets an eligible person exercise that permission through the agent identified by `key`. A nonmember gains nothing. Another agent still needs its own permission under NeedsRule. An explicit denial still wins.
+
+The caller resolves the key from a trusted registration. Replace `anyone()` with `owner()` to restrict delegation to the owner. Use `create_any_agent_matcher(person)` for the different case of one subject through any agent. The two choices concern different parts of the actor.
+
+### Allow eligible people through one agent <a href="https://github.com/TrustBound/dream_access/blob/1.0.0/test/snippets/explicit_delegation.gleam"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a>
+
+```gleam
+import dream_access.{
+  type AgentRef, type Rules, allow, anyone, permission, role, rules, through,
+}
+
+pub fn explicit_delegation(
+  key: AgentRef,
+  operation: operation,
+) -> Rules(operation) {
+  rules()
+  |> allow(role("member"), to: permission(operation))
+  |> allow(through(anyone(), key), to: permission(operation))
+}
+```

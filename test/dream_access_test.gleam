@@ -37,6 +37,7 @@ import snippets/audit.{audit}
 import snippets/basic.{basic}
 import snippets/condition.{condition}
 import snippets/delegation.{delegation}
+import snippets/explicit_delegation.{explicit_delegation}
 import snippets/identity.{identity}
 import snippets/paths.{paths}
 import snippets/policy.{policy}
@@ -69,6 +70,7 @@ pub fn main() {
     version_tests(),
     audit_tests(),
     identity_tests(),
+    explicit_tests(),
     testing_test.tests(),
   ])
   |> results_reporters([bdd.new()])
@@ -4402,4 +4404,161 @@ fn reload_matcher(
     ]),
   )
   deserialize_rules(stored, using: reader)
+}
+
+fn explicit_tests() -> TestSuite {
+  describe("Explicit delegation", [
+    it("expand the explicit delegation example to the two stated grants", fn() {
+      // Arrange
+      let key = reader_ref()
+      let delegated = through(anyone(), key)
+      let expected =
+        rules()
+        |> allow(role("member"), to: permission(Read))
+        |> allow(delegated, to: permission(Read))
+
+      // Act
+      let actual = explicit_delegation(key, Read)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(expected)
+      |> or_fail_with(
+        "Expected the operation to expand the explicit delegation example to the two stated grants",
+      )
+    }),
+    it("allow an eligible member through the exact registration", fn() {
+      // Arrange
+
+      let key = reader_ref()
+      let policy = explicit_delegation(key, Read)
+      let person = Principal("lee", "lab", ["member"])
+      let action = Action(Read, "lab", None)
+      let actor = Actor(ForPerson(person), [key])
+
+      // Act
+      let actual = authorize_action(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Allow)
+      |> or_fail_with(
+        "Expected the operation to allow an eligible member through the exact registration",
+      )
+    }),
+    it(
+      "keep the personal permission check for an unrestricted delegation subject",
+      fn() {
+        // Arrange
+
+        let key = reader_ref()
+        let policy = explicit_delegation(key, Read)
+        let person = Principal("lee", "lab", [])
+        let action = Action(Read, "lab", None)
+        let actor = Actor(ForPerson(person), [key])
+
+        // Act
+        let actual = authorize_action(policy, actor, action)
+
+        // Assert
+        actual
+        |> should
+        |> be_equal(Deny("Add an allow rule for this authority and operation."))
+        |> or_fail_with(
+          "Expected the operation to keep the personal permission check for an unrestricted delegation subject",
+        )
+      },
+    ),
+    it("refuse an eligible person through a different registration", fn() {
+      // Arrange
+
+      let key = reader_ref()
+      let policy = explicit_delegation(key, Read)
+      let person = Principal("lee", "lab", ["member"])
+      let action = Action(Read, "lab", None)
+      let actor = Actor(ForPerson(person), [writer_ref()])
+
+      // Act
+      let actual = authorize_action(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Deny(
+        "Add an allow rule with through for this agent and operation.",
+      ))
+      |> or_fail_with(
+        "Expected the operation to refuse an eligible person through a different registration",
+      )
+    }),
+    it("withhold permission when an intermediary lacks a grant", fn() {
+      // Arrange
+
+      let key = reader_ref()
+      let policy = explicit_delegation(key, Read)
+      let person = Principal("lee", "lab", ["member"])
+      let action = Action(Read, "lab", None)
+      let actor = Actor(ForPerson(person), [helper_ref(), key])
+
+      // Act
+      let actual = authorize_action(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Deny(
+        "Add an allow rule with through for this agent and operation.",
+      ))
+      |> or_fail_with(
+        "Expected the operation to withhold permission when an intermediary lacks a grant",
+      )
+    }),
+    it(
+      "honor denial of a specific delegation for an otherwise eligible member",
+      fn() {
+        // Arrange
+
+        let key = reader_ref()
+        let policy = explicit_delegation(key, Read)
+        let person = Principal("lee", "lab", ["member"])
+        let action = Action(Read, "lab", None)
+        let actor = Actor(ForPerson(person), [key])
+        let restricted =
+          deny(policy, through(role("member"), key), to: permission(Read))
+
+        // Act
+        let actual = authorize_action(restricted, actor, action)
+
+        // Assert
+        actual
+        |> should
+        |> be_equal(Deny("An explicit deny rule applies."))
+        |> or_fail_with(
+          "Expected the operation to honor denial of a specific delegation for an otherwise eligible member",
+        )
+      },
+    ),
+    it("keep an unrelated operation unmatched", fn() {
+      // Arrange
+
+      let key = reader_ref()
+      let policy = explicit_delegation(key, Read)
+      let person = Principal("lee", "lab", ["member"])
+      let action = Action(Edit, "lab", None)
+      let actor = Actor(ForPerson(person), [key])
+
+      // Act
+      let actual = authorize_action(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Deny("Add an allow rule for this authority and operation."))
+      |> or_fail_with(
+        "Expected the operation to keep an unrelated operation unmatched",
+      )
+    }),
+  ])
 }
