@@ -1,14 +1,16 @@
 //// Exercise authorization only through the public interface.
 
 import dream_access.{
-  type Action, type Actor, type RuleFault, type RuleNames, type Rules, Action,
-  Actor, Allow, AmbiguousReference, AnsweredBy, AsItself, Ask, AsksFirst,
+  type Action, type Actor, type AudienceAccess, type Principal,
+  type ReaderAccess, type RuleFault, type RuleNames, type Rules, Action, Actor,
+  AllRows, Allow, AmbiguousReference, AnsweredBy, AsItself, Ask, AsksFirst,
   ByPolicy, CodeOnlyCondition, Deny, ForPerson, FullAccess, GrantId, Inherits,
   InvalidRuleJson, InvalidRuleShape, MatcherName, NeedsRule, NoAccess,
-  OperationName, Outstanding, OwnAccess, Principal, Queryable, RequiresItem,
-  ReviewPolicyRef, StandingInFor, UnknownApproval, UnknownEffect, UnknownMode,
-  UnknownReference, UnregisteredValue, add_approval, allow, anyone, ask,
-  authorize_access, authorize_action, create_any_agent_matcher,
+  NoAudience, OperationName, Outstanding, OwnAccess, OwnedRows, Principal,
+  Queryable, RequiresItem, ReviewPolicyRef, SharedAccess, StandingInFor,
+  UnknownApproval, UnknownEffect, UnknownMode, UnknownReference,
+  UnregisteredValue, add_approval, allow, anyone, ask, authorize_access,
+  authorize_action, authorize_audience, create_any_agent_matcher,
   create_review_requirement, create_rule_names, deny, deserialize_rules,
   directly, get_agent_default, itself, owner, permission, role, rules,
   serialize_rules, set_agent_default, through, validate_access, when,
@@ -22,8 +24,10 @@ import dream_test/suite.{type TestSuite}
 import dream_test/unit.{describe, it}
 import gleam/dynamic/decode.{DecodeError}
 import gleam/json.{UnableToDecode, UnexpectedEndOfInput}
+import gleam/list.{all, any, contains}
 import gleam/option.{None, Some}
 import gleam/result.{map, try}
+import snippets/audience.{audience}
 import snippets/basic.{basic}
 import snippets/condition.{condition}
 import snippets/delegation.{delegation}
@@ -36,6 +40,11 @@ import snippets/saved.{saved}
 import snippets/scope.{scope}
 import snippets/self.{self}
 
+type Visibility {
+  Visible
+  Hidden
+}
+
 type Operation {
   Read
   Edit
@@ -43,7 +52,13 @@ type Operation {
 }
 
 pub fn main() {
-  runner.new([tests(), mode_tests(), access_tests(), saved_tests()])
+  runner.new([
+    tests(),
+    mode_tests(),
+    access_tests(),
+    saved_tests(),
+    audience_tests(),
+  ])
   |> results_reporters([bdd.new()])
   |> runner.coverage(
     coverage.new()
@@ -3007,4 +3022,491 @@ fn restore(
 ) -> Result(Rules(Operation), Error(RuleFault)) {
   use stored <- try(save(policy))
   load(stored)
+}
+
+fn audience_tests() -> TestSuite {
+  describe("Shared store predicates", [
+    it("preserve distinct reader roles in the guide", fn() {
+      // Arrange
+      let lee = Actor(ForPerson(Principal("lee", "lab", ["support"])), [])
+      let kim = Actor(ForPerson(Principal("kim", "lab", ["finance"])), [])
+
+      // Act
+      let actual = audience()
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(SharedAccess(AllRows(lee), [AllRows(kim)]))
+      |> or_fail_with(
+        "Expected the operation to preserve distinct reader roles in the guide",
+      )
+    }),
+    it("always include the accountable actor", fn() {
+      // Arrange
+      let policy = rules() |> allow(anyone(), to: permission(Read))
+      let accountable =
+        Actor(ForPerson(Principal("lee", "lab", ["support"])), [])
+
+      // Act
+      let actual =
+        authorize_audience(policy, Read, by: accountable, readers: [])
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(SharedAccess(AllRows(accountable), []))
+      |> or_fail_with(
+        "Expected the operation to always include the accountable actor",
+      )
+    }),
+    it("keep owner restrictions alongside other full readers", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(owner(), to: permission(Read))
+        |> allow(role("finance"), to: permission(Read))
+      let accountable =
+        Actor(ForPerson(Principal("lee", "lab", ["support"])), [])
+      let kim = Actor(ForPerson(Principal("kim", "lab", ["finance"])), [])
+
+      // Act
+      let actual =
+        authorize_audience(policy, Read, by: accountable, readers: [Some(kim)])
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(SharedAccess(OwnedRows(accountable), [AllRows(kim)]))
+      |> or_fail_with(
+        "Expected the operation to keep owner restrictions alongside other full readers",
+      )
+    }),
+    it("keep owner restrictions for separate people", fn() {
+      // Arrange
+      let policy = rules() |> allow(owner(), to: permission(Read))
+      let accountable =
+        Actor(ForPerson(Principal("lee", "lab", ["support"])), [])
+      let kim = Actor(ForPerson(Principal("kim", "lab", ["finance"])), [])
+
+      // Act
+      let actual =
+        authorize_audience(policy, Read, by: accountable, readers: [Some(kim)])
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(SharedAccess(OwnedRows(accountable), [OwnedRows(kim)]))
+      |> or_fail_with(
+        "Expected the operation to keep owner restrictions for separate people",
+      )
+    }),
+    it(
+      "fail the whole audience when the accountable actor lacks permission",
+      fn() {
+        // Arrange
+        let policy = rules() |> allow(role("finance"), to: permission(Read))
+        let accountable =
+          Actor(ForPerson(Principal("lee", "lab", ["support"])), [])
+        let kim = Actor(ForPerson(Principal("kim", "lab", ["finance"])), [])
+
+        // Act
+        let actual =
+          authorize_audience(policy, Read, by: accountable, readers: [Some(kim)])
+
+        // Assert
+        actual
+        |> should
+        |> be_equal(NoAudience(
+          "Add an allow rule for this authority and operation.",
+        ))
+        |> or_fail_with(
+          "Expected the operation to fail the whole audience when the accountable actor lacks permission",
+        )
+      },
+    ),
+    it("fail the whole audience when a reader lacks permission", fn() {
+      // Arrange
+      let policy = rules() |> allow(role("support"), to: permission(Read))
+      let accountable =
+        Actor(ForPerson(Principal("lee", "lab", ["support"])), [])
+      let kim = Actor(ForPerson(Principal("kim", "lab", ["finance"])), [])
+
+      // Act
+      let actual =
+        authorize_audience(policy, Read, by: accountable, readers: [Some(kim)])
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(NoAudience(
+        "Add an allow rule for this authority and operation.",
+      ))
+      |> or_fail_with(
+        "Expected the operation to fail the whole audience when a reader lacks permission",
+      )
+    }),
+    it("reject a missing reader in the middle of a resolved audience", fn() {
+      // Arrange
+      let policy = rules() |> allow(anyone(), to: permission(Read))
+      let accountable =
+        Actor(ForPerson(Principal("lee", "lab", ["support"])), [])
+      let kim = Actor(ForPerson(Principal("kim", "lab", ["finance"])), [])
+
+      // Act
+      let actual =
+        authorize_audience(policy, Read, by: accountable, readers: [
+          Some(kim),
+          None,
+          Some(accountable),
+        ])
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(NoAudience("Supply a current identity for every reader."))
+      |> or_fail_with(
+        "Expected the operation to reject a missing reader in the middle of a resolved audience",
+      )
+    }),
+    it("refuse the same person in a different organization", fn() {
+      // Arrange
+      let policy = rules() |> allow(anyone(), to: permission(Read))
+      let accountable =
+        Actor(ForPerson(Principal("lee", "lab", ["support"])), [])
+      let other = Actor(ForPerson(Principal("lee", "other", ["support"])), [])
+
+      // Act
+      let actual =
+        authorize_audience(policy, Read, by: accountable, readers: [Some(other)])
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(NoAudience(
+        "Every reader must belong to the same organization.",
+      ))
+      |> or_fail_with(
+        "Expected the operation to refuse the same person in a different organization",
+      )
+    }),
+    it("keep the validated grant and full path on a delegated reader", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(anyone(), to: permission(Read))
+        |> set_agent_default(Inherits)
+      let accountable =
+        Actor(ForPerson(Principal("lee", "lab", ["support"])), [])
+      let reader =
+        Actor(
+          StandingInFor(Principal("lee", "lab", ["support"]), GrantId("g")),
+          ["worker", "helper"],
+        )
+
+      // Act
+      let actual =
+        authorize_audience(policy, Read, by: accountable, readers: [
+          Some(reader),
+        ])
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(SharedAccess(AllRows(accountable), [AllRows(reader)]))
+      |> or_fail_with(
+        "Expected the operation to keep the validated grant and full path on a delegated reader",
+      )
+    }),
+    it("refuse inherited access when an intermediary is denied", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(anyone(), to: permission(Read))
+        |> set_agent_default(Inherits)
+        |> deny(through(anyone(), "worker"), to: permission(Read))
+      let accountable =
+        Actor(ForPerson(Principal("lee", "lab", ["support"])), [])
+      let reader =
+        Actor(
+          StandingInFor(Principal("lee", "lab", ["support"]), GrantId("g")),
+          ["worker", "helper"],
+        )
+
+      // Act
+      let actual =
+        authorize_audience(policy, Read, by: accountable, readers: [
+          Some(reader),
+        ])
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(NoAudience("An explicit deny rule applies."))
+      |> or_fail_with(
+        "Expected the operation to refuse inherited access when an intermediary is denied",
+      )
+    }),
+    it("reject item conditions even when a broad grant matches", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(anyone(), to: permission(Read))
+        |> deny(role("finance"), to: when(permission(Read), is_guest))
+      let accountable =
+        Actor(ForPerson(Principal("lee", "lab", ["support"])), [])
+
+      // Act
+      let actual =
+        authorize_audience(policy, Read, by: accountable, readers: [])
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(NoAudience(
+        "Use authorize_action for rules with conditions or review.",
+      ))
+      |> or_fail_with(
+        "Expected the operation to reject item conditions even when a broad grant matches",
+      )
+    }),
+    it("reject review requirements on a shared operation", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(
+          owner(),
+          to: add_approval(permission(Read), ask(answered_by: role("reviewer"))),
+        )
+      let accountable =
+        Actor(ForPerson(Principal("lee", "lab", ["support"])), [])
+
+      // Act
+      let actual =
+        authorize_audience(policy, Read, by: accountable, readers: [])
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(NoAudience(
+        "Use authorize_action for rules with conditions or review.",
+      ))
+      |> or_fail_with(
+        "Expected the operation to reject review requirements on a shared operation",
+      )
+    }),
+    it("keep self authority separate from sponsor membership", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(role("support"), to: permission(Read))
+        |> allow(itself("worker"), to: permission(Read))
+      let accountable =
+        Actor(ForPerson(Principal("lee", "lab", ["support"])), [])
+      let bot =
+        Actor(
+          AsItself("worker", "lab", [Principal("lee", "lab", ["support"])]),
+          [],
+        )
+
+      // Act
+      let actual =
+        authorize_audience(policy, Read, by: accountable, readers: [Some(bot)])
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(SharedAccess(AllRows(accountable), [AllRows(bot)]))
+      |> or_fail_with(
+        "Expected the operation to keep self authority separate from sponsor membership",
+      )
+    }),
+    it(
+      "preserve reader order and distinct authorities of the same person",
+      fn() {
+        // Arrange
+        let policy = rules() |> allow(anyone(), to: permission(Read))
+        let accountable =
+          Actor(ForPerson(Principal("lee", "lab", ["support"])), [])
+        let kim = Actor(ForPerson(Principal("kim", "lab", ["finance"])), [])
+
+        // Act
+        let actual =
+          authorize_audience(policy, Read, by: accountable, readers: [
+            Some(kim),
+            Some(accountable),
+            Some(kim),
+          ])
+
+        // Assert
+        actual
+        |> should
+        |> be_equal(
+          SharedAccess(AllRows(accountable), [
+            AllRows(kim),
+            AllRows(accountable),
+            AllRows(kim),
+          ]),
+        )
+        |> or_fail_with(
+          "Expected the operation to preserve reader order and distinct authorities of the same person",
+        )
+      },
+    ),
+    it("permit two readers who qualify through distinct roles", fn() {
+      // Arrange
+      let predicates = audience()
+
+      // Act
+      let actual = apply_item(predicates, "lee", ["support", "finance"])
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Visible)
+      |> or_fail_with(
+        "Expected the operation to permit two readers who qualify through distinct roles",
+      )
+    }),
+    it("exclude an item open to only one of two readers", fn() {
+      // Arrange
+      let predicates = audience()
+
+      // Act
+      let actual = apply_item(predicates, "lee", ["finance"])
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Hidden)
+      |> or_fail_with(
+        "Expected the operation to exclude an item open to only one of two readers",
+      )
+    }),
+    it("exclude an item when the second reader cannot see it", fn() {
+      // Arrange
+      let predicates = audience()
+
+      // Act
+      let actual = apply_item(predicates, "lee", ["support"])
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Hidden)
+      |> or_fail_with(
+        "Expected the operation to exclude an item when the second reader cannot see it",
+      )
+    }),
+    it("exclude an item when the audience was denied", fn() {
+      // Arrange
+      let predicates = NoAudience("missing authority")
+
+      // Act
+      let actual = apply_item(predicates, "lee", ["finance", "support"])
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Hidden)
+      |> or_fail_with(
+        "Expected the operation to exclude an item when the audience was denied",
+      )
+    }),
+    it("require the audience even for matching ownership", fn() {
+      // Arrange
+      let policy = rules() |> allow(owner(), to: permission(Read))
+      let actor = Actor(ForPerson(Principal("lee", "lab", ["editor"])), [])
+      let predicates = authorize_audience(policy, Read, by: actor, readers: [])
+
+      // Act
+      let actual = apply_item(predicates, "lee", ["finance"])
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Hidden)
+      |> or_fail_with(
+        "Expected the operation to require the audience even for matching ownership",
+      )
+    }),
+    it("require ownership even for a matching role", fn() {
+      // Arrange
+      let policy = rules() |> allow(owner(), to: permission(Read))
+      let actor = Actor(ForPerson(Principal("lee", "lab", ["editor"])), [])
+      let predicates = authorize_audience(policy, Read, by: actor, readers: [])
+
+      // Act
+      let actual = apply_item(predicates, "kim", ["editor"])
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Hidden)
+      |> or_fail_with(
+        "Expected the operation to require ownership even for a matching role",
+      )
+    }),
+    it("allow a matching owner and role", fn() {
+      // Arrange
+      let policy = rules() |> allow(owner(), to: permission(Read))
+      let actor = Actor(ForPerson(Principal("lee", "lab", ["editor"])), [])
+      let predicates = authorize_audience(policy, Read, by: actor, readers: [])
+
+      // Act
+      let actual = apply_item(predicates, "lee", ["editor"])
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Visible)
+      |> or_fail_with(
+        "Expected the operation to allow a matching owner and role",
+      )
+    }),
+  ])
+}
+
+// Evaluate one role-scoped row, as a store would within its query.
+fn apply_item(
+  audience: AudienceAccess,
+  owner: String,
+  roles: List(String),
+) -> Visibility {
+  case audience {
+    NoAudience(_) -> Hidden
+    SharedAccess(first, readers) ->
+      get_visibility(all([first, ..readers], match_item(_, owner, roles)))
+  }
+}
+
+fn get_visibility(visible: Bool) -> Visibility {
+  case visible {
+    True -> Visible
+    False -> Hidden
+  }
+}
+
+fn match_item(
+  reader: ReaderAccess,
+  owner: String,
+  roles: List(String),
+) -> Bool {
+  case reader.actor.authority {
+    AsItself(_, _, _) -> False
+    ForPerson(person) | StandingInFor(person, _) ->
+      match_ownership(reader, person, owner)
+      && any(person.roles, contains(roles, _))
+  }
+}
+
+fn match_ownership(
+  reader: ReaderAccess,
+  person: Principal,
+  owner: String,
+) -> Bool {
+  case reader {
+    AllRows(_) -> True
+    OwnedRows(_) -> person.id == owner
+  }
 }
