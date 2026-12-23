@@ -100,6 +100,42 @@ pub type Verdict {
   Deny(reason: String)
 }
 
+/// Whether an operation can be evaluated before loading individual rows.
+pub type QuerySupport {
+  /// The store can apply the operation's rules as a predicate.
+  Queryable
+  /// An item condition or review requires an individual check.
+  RequiresItem(reason: String)
+}
+
+/// The operation's scope in the actor's current organization.
+/// Every selected row must also satisfy its own audience check.
+pub type Access {
+  /// The store must return no rows.
+  NoAccess(reason: String)
+  /// Only items owned by this person can match.
+  OwnAccess(organization: String, owner: String)
+  /// Any item whose audience admits this actor can match.
+  FullAccess(organization: String, roles: List(String))
+}
+
+/// A reader's own identity, path and grant remain available to the store.
+/// In both cases, apply this reader's membership to each item's audience.
+pub type ReaderAccess {
+  /// Apply the audience predicate without an extra ownership condition.
+  AllRows(actor: Actor)
+  /// Require the reader to own the item as well as meet its audience.
+  OwnedRows(actor: Actor)
+}
+
+/// A store evaluates all readers in a single query before ranking or paging.
+pub type AudienceAccess {
+  /// A missing or unauthorized reader prevents the shared read.
+  NoAudience(reason: String)
+  /// Require a match for the accountable actor and every other reader.
+  SharedAccess(accountable: ReaderAccess, readers: List(ReaderAccess))
+}
+
 type Entry(operation) {
   Entry(matcher: Matcher, permission: Permission(operation), effect: Effect)
 }
@@ -645,6 +681,126 @@ pub fn authorize_action(
   case is_scoped(actor, action.organization) {
     False -> Deny("Supply current authority for this organization.")
     True -> authorize_path(rules, actor, action)
+  }
+}
+
+/// Check an operation at rule loading time without evaluating callbacks.
+/// Use authorize_action on an individual item when review or data is needed.
+///
+/// ### Validate a many-row operation <a href="https://github.com/TrustBound/dream_access/blob/1.0.0/test/snippets/queryable.gleam"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a>
+///
+/// ```gleam
+/// import dream_access.{
+///   type QuerySupport, add_approval, allow, anyone, ask, permission, role, rules,
+///   validate_access,
+/// }
+///
+/// pub fn queryable() -> QuerySupport {
+///   let check = ask(answered_by: role("reviewer"))
+///   let policy =
+///     rules() |> allow(anyone(), to: add_approval(permission("edit"), check))
+///   validate_access(policy, "edit")
+/// }
+/// ```
+pub fn validate_access(
+  rules: Rules(operation),
+  operation: operation,
+) -> QuerySupport {
+  case any(rules.entries, has_item_requirement(_, operation)) {
+    True ->
+      RequiresItem("Use authorize_action for rules with conditions or review.")
+    False -> Queryable
+  }
+}
+
+/// Determine the row scope for a single current actor. The store also
+/// checks each item's audience, including for owner-only access.
+///
+/// ### Scope rows to the current owner <a href="https://github.com/TrustBound/dream_access/blob/1.0.0/test/snippets/scope.gleam"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a>
+///
+/// ```gleam
+/// import dream_access.{
+///   type Access, Actor, ForPerson, Principal, allow, authorize_access, owner,
+///   permission, rules,
+/// }
+///
+/// pub fn scope() -> Access {
+///   let policy = rules() |> allow(owner(), to: permission("read"))
+///   let person = Principal("kim", "studio", ["editor"])
+///   authorize_access(policy, Actor(ForPerson(person), []), "read")
+///   // -> OwnAccess("studio", "kim")
+/// }
+/// ```
+pub fn authorize_access(
+  rules: Rules(operation),
+  actor: Actor,
+  operation: operation,
+) -> Access {
+  case validate_access(rules, operation) {
+    RequiresItem(reason) -> NoAccess(reason)
+    Queryable -> authorize_rows(rules, actor, operation)
+  }
+}
+
+fn has_item_requirement(entry: Entry(operation), operation: operation) -> Bool {
+  case entry.permission {
+    Permission(_, [], None) -> False
+    Permission(candidate, _, _) -> candidate == operation
+  }
+}
+
+fn authorize_rows(
+  rules: Rules(operation),
+  actor: Actor,
+  operation: operation,
+) -> Access {
+  case actor.authority {
+    ForPerson(person) | StandingInFor(person, _) ->
+      authorize_person_rows(rules, actor, person, operation)
+    AsItself(_, organization, _) ->
+      authorize_self_rows(rules, actor, organization, operation)
+  }
+}
+
+// Once conditions are excluded, ownership is the only row-dependent
+// matcher. Evaluate both partitions through the normal delegation checks.
+fn authorize_person_rows(
+  rules: Rules(operation),
+  actor: Actor,
+  person: Principal,
+  operation: operation,
+) -> Access {
+  let other = Action(operation, person.organization, None)
+  let own = Action(..other, owner: Some(person.id))
+  let owned = authorize_action(rules, actor, own)
+  let remaining = authorize_action(rules, actor, other)
+  apply_scope(owned, remaining, person)
+}
+
+fn apply_scope(
+  owned: Verdict,
+  remaining: Verdict,
+  person: Principal,
+) -> Access {
+  case owned, remaining {
+    Deny(reason), _ -> NoAccess(reason)
+    Ask(_), _ ->
+      NoAccess("Resolve review for this actor with authorize_action.")
+    Allow, Allow -> FullAccess(person.organization, person.roles)
+    Allow, _ -> OwnAccess(person.organization, person.id)
+  }
+}
+
+fn authorize_self_rows(
+  rules: Rules(operation),
+  actor: Actor,
+  organization: String,
+  operation: operation,
+) -> Access {
+  let action = Action(operation, organization, None)
+  case authorize_action(rules, actor, action) {
+    Allow -> FullAccess(organization, [])
+    _ -> NoAccess("Supply a current, explicitly permitted agent identity.")
   }
 }
 

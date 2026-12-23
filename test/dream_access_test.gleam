@@ -2,11 +2,12 @@
 
 import dream_access.{
   type Action, type Actor, Action, Actor, Allow, AnsweredBy, AsItself, Ask,
-  AsksFirst, ByPolicy, Deny, ForPerson, GrantId, Inherits, NeedsRule,
-  Outstanding, Principal, ReviewPolicyRef, StandingInFor, add_approval, allow,
-  anyone, ask, authorize_action, create_any_agent_matcher,
+  AsksFirst, ByPolicy, Deny, ForPerson, FullAccess, GrantId, Inherits, NeedsRule,
+  NoAccess, Outstanding, OwnAccess, Principal, Queryable, RequiresItem,
+  ReviewPolicyRef, StandingInFor, add_approval, allow, anyone, ask,
+  authorize_access, authorize_action, create_any_agent_matcher,
   create_review_requirement, deny, directly, get_agent_default, itself, owner,
-  permission, role, rules, set_agent_default, through, when,
+  permission, role, rules, set_agent_default, through, validate_access, when,
 }
 import dream_test/coverage.{json_path, minimum_percent, show_missing}
 import dream_test/matchers.{be_equal, or_fail_with, should}
@@ -20,8 +21,10 @@ import snippets/condition.{condition}
 import snippets/delegation.{delegation}
 import snippets/paths.{paths}
 import snippets/policy.{policy}
+import snippets/queryable.{queryable}
 import snippets/reload.{reload}
 import snippets/review.{review}
+import snippets/scope.{scope}
 import snippets/self.{self}
 
 type Operation {
@@ -30,7 +33,7 @@ type Operation {
 }
 
 pub fn main() {
-  runner.new([tests(), mode_tests()])
+  runner.new([tests(), mode_tests(), access_tests()])
   |> results_reporters([bdd.new()])
   |> runner.coverage(
     coverage.new()
@@ -1915,4 +1918,389 @@ fn is_guest(actor: Actor, _action: Action(Operation)) -> Bool {
 
 fn is_member(_actor: Actor, action: Action(Operation)) -> Bool {
   action.organization == "lab"
+}
+
+fn access_tests() -> TestSuite {
+  describe("Store query access", [
+    it("limit the guide query to the authenticated owner", fn() {
+      // Act
+      let actual = scope()
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(OwnAccess("studio", "kim"))
+      |> or_fail_with(
+        "Expected the operation to limit the guide query to the authenticated owner",
+      )
+    }),
+    it("flag review before the guide query runs", fn() {
+      // Act
+      let actual = queryable()
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(RequiresItem(
+        "Use authorize_action for rules with conditions or review.",
+      ))
+      |> or_fail_with(
+        "Expected the operation to flag review before the guide query runs",
+      )
+    }),
+    it("deny rows when no permission matches", fn() {
+      // Arrange
+      let policy = rules()
+      let person = Principal("lee", "lab", ["support", "editor"])
+      let actor = Actor(ForPerson(person), [])
+
+      // Act
+      let actual = authorize_access(policy, actor, Read)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(NoAccess(
+        "Add an allow rule for this authority and operation.",
+      ))
+      |> or_fail_with(
+        "Expected the operation to deny rows when no permission matches",
+      )
+    }),
+    it("retain all current membership roles on full access", fn() {
+      // Arrange
+      let policy = rules() |> allow(role("editor"), to: permission(Read))
+      let person = Principal("lee", "lab", ["support", "editor"])
+      let actor = Actor(ForPerson(person), [])
+
+      // Act
+      let actual = authorize_access(policy, actor, Read)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(FullAccess("lab", ["support", "editor"]))
+      |> or_fail_with(
+        "Expected the operation to retain all current membership roles on full access",
+      )
+    }),
+    it("preserve owner scope alongside an unrelated grant", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(owner(), to: permission(Read))
+        |> allow(role("finance"), to: permission(Read))
+      let person = Principal("lee", "lab", ["support", "editor"])
+      let actor = Actor(ForPerson(person), [])
+
+      // Act
+      let actual = authorize_access(policy, actor, Read)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(OwnAccess("lab", "lee"))
+      |> or_fail_with(
+        "Expected the operation to preserve owner scope alongside an unrelated grant",
+      )
+    }),
+    it("apply matching refusals before broad grants", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> deny(role("support"), to: permission(Read))
+        |> allow(anyone(), to: permission(Read))
+      let person = Principal("lee", "lab", ["support", "editor"])
+      let actor = Actor(ForPerson(person), [])
+
+      // Act
+      let actual = authorize_access(policy, actor, Read)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(NoAccess("An explicit deny rule applies."))
+      |> or_fail_with(
+        "Expected the operation to apply matching refusals before broad grants",
+      )
+    }),
+    it("avoid granting every row when owned rows are denied", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(anyone(), to: permission(Read))
+        |> deny(owner(), to: permission(Read))
+      let person = Principal("lee", "lab", ["support", "editor"])
+      let actor = Actor(ForPerson(person), [])
+
+      // Act
+      let actual = authorize_access(policy, actor, Read)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(NoAccess("An explicit deny rule applies."))
+      |> or_fail_with(
+        "Expected the operation to avoid granting every row when owned rows are denied",
+      )
+    }),
+    it("reject even a conditional denial for a different role", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(anyone(), to: permission(Read))
+        |> deny(role("finance"), to: when(permission(Read), is_member))
+      let person = Principal("lee", "lab", ["support", "editor"])
+      let actor = Actor(ForPerson(person), [])
+
+      // Act
+      let actual = authorize_access(policy, actor, Read)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(NoAccess(
+        "Use authorize_action for rules with conditions or review.",
+      ))
+      |> or_fail_with(
+        "Expected the operation to reject even a conditional denial for a different role",
+      )
+    }),
+    it("keep a conditional edit from preventing a read", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(anyone(), to: permission(Read))
+        |> allow(anyone(), to: when(permission(Edit), is_member))
+      let person = Principal("lee", "lab", ["support", "editor"])
+      let actor = Actor(ForPerson(person), [])
+
+      // Act
+      let actual = authorize_access(policy, actor, Read)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(FullAccess("lab", ["support", "editor"]))
+      |> or_fail_with(
+        "Expected the operation to keep a conditional edit from preventing a read",
+      )
+    }),
+    it("reject an approval binding on the queried operation", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(anyone(), to: permission(Read))
+        |> allow(
+          owner(),
+          to: add_approval(permission(Read), ask(answered_by: role("editor"))),
+        )
+      let person = Principal("lee", "lab", ["support", "editor"])
+      let actor = Actor(ForPerson(person), [])
+
+      // Act
+      let actual = authorize_access(policy, actor, Read)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(NoAccess(
+        "Use authorize_action for rules with conditions or review.",
+      ))
+      |> or_fail_with(
+        "Expected the operation to reject an approval binding on the queried operation",
+      )
+    }),
+    it("require the named agent to have its own rule", fn() {
+      // Arrange
+      let policy = rules() |> allow(role("editor"), to: permission(Read))
+      let person = Principal("lee", "lab", ["support", "editor"])
+      let actor = Actor(ForPerson(person), ["reader"])
+
+      // Act
+      let actual = authorize_access(policy, actor, Read)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(NoAccess(
+        "Add an allow rule with through for this agent and operation.",
+      ))
+      |> or_fail_with(
+        "Expected the operation to require the named agent to have its own rule",
+      )
+    }),
+    it("keep the principal owner condition through an explicit agent", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(owner(), to: permission(Read))
+        |> allow(through(anyone(), "reader"), to: permission(Read))
+      let person = Principal("lee", "lab", ["support", "editor"])
+      let actor = Actor(ForPerson(person), ["reader"])
+
+      // Act
+      let actual = authorize_access(policy, actor, Read)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(OwnAccess("lab", "lee"))
+      |> or_fail_with(
+        "Expected the operation to keep the principal owner condition through an explicit agent",
+      )
+    }),
+    it("narrow broad personal access to the delegated owner rule", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(role("editor"), to: permission(Read))
+        |> allow(through(owner(), "reader"), to: permission(Read))
+      let person = Principal("lee", "lab", ["support", "editor"])
+      let actor = Actor(ForPerson(person), ["reader"])
+
+      // Act
+      let actual = authorize_access(policy, actor, Read)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(OwnAccess("lab", "lee"))
+      |> or_fail_with(
+        "Expected the operation to narrow broad personal access to the delegated owner rule",
+      )
+    }),
+    it("refuse a missing intermediary in the delegation path", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(role("editor"), to: permission(Read))
+        |> allow(through(anyone(), "helper"), to: permission(Read))
+      let person = Principal("lee", "lab", ["support", "editor"])
+      let actor = Actor(ForPerson(person), ["reader", "helper"])
+
+      // Act
+      let actual = authorize_access(policy, actor, Read)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(NoAccess(
+        "Add an allow rule with through for this agent and operation.",
+      ))
+      |> or_fail_with(
+        "Expected the operation to refuse a missing intermediary in the delegation path",
+      )
+    }),
+    it("keep a stand-in within inherited personal scope", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(owner(), to: permission(Read))
+        |> set_agent_default(Inherits)
+      let person = Principal("lee", "lab", ["support", "editor"])
+      let actor = Actor(StandingInFor(person, GrantId("grant")), ["reader"])
+
+      // Act
+      let actual = authorize_access(policy, actor, Read)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(OwnAccess("lab", "lee"))
+      |> or_fail_with(
+        "Expected the operation to keep a stand-in within inherited personal scope",
+      )
+    }),
+    it("reject a stand-in without an agent", fn() {
+      // Arrange
+      let policy = rules() |> allow(anyone(), to: permission(Read))
+      let person = Principal("lee", "lab", ["support", "editor"])
+      let actor = Actor(StandingInFor(person, GrantId("grant")), [])
+
+      // Act
+      let actual = authorize_access(policy, actor, Read)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(NoAccess("Supply current authority for this organization."))
+      |> or_fail_with(
+        "Expected the operation to reject a stand-in without an agent",
+      )
+    }),
+    it("avoid authorizing a delegated query that needs review", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(anyone(), to: permission(Read))
+        |> set_agent_default(AsksFirst(role("reviewer")))
+      let person = Principal("lee", "lab", ["support", "editor"])
+      let actor = Actor(ForPerson(person), ["reader"])
+
+      // Act
+      let actual = authorize_access(policy, actor, Read)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(NoAccess(
+        "Resolve review for this actor with authorize_action.",
+      ))
+      |> or_fail_with(
+        "Expected the operation to avoid authorizing a delegated query that needs review",
+      )
+    }),
+    it("exclude sponsor roles from agent row selection", fn() {
+      // Arrange
+      let policy = rules() |> allow(itself("bot"), to: permission(Read))
+      let person = Principal("lee", "lab", ["support", "editor"])
+      let actor = Actor(AsItself("bot", "lab", [person]), [])
+
+      // Act
+      let actual = authorize_access(policy, actor, Read)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(FullAccess("lab", []))
+      |> or_fail_with(
+        "Expected the operation to exclude sponsor roles from agent row selection",
+      )
+    }),
+    it("refuse sponsor authority on an agent query", fn() {
+      // Arrange
+      let policy = rules() |> allow(role("editor"), to: permission(Read))
+      let person = Principal("lee", "lab", ["support", "editor"])
+      let actor = Actor(AsItself("bot", "lab", [person]), [])
+
+      // Act
+      let actual = authorize_access(policy, actor, Read)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(NoAccess(
+        "Supply a current, explicitly permitted agent identity.",
+      ))
+      |> or_fail_with(
+        "Expected the operation to refuse sponsor authority on an agent query",
+      )
+    }),
+    it("accept a query with no item predicates", fn() {
+      // Arrange
+      let policy = rules() |> allow(anyone(), to: permission(Read))
+
+      // Act
+      let actual = validate_access(policy, Read)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Queryable)
+      |> or_fail_with(
+        "Expected the operation to accept a query with no item predicates",
+      )
+    }),
+  ])
 }
