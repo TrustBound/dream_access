@@ -43,20 +43,24 @@ pub fn basic() -> Verdict {
 ```gleam
 import dream_access.{
   type Verdict, Action, Actor, ForPerson, Principal, allow, authorize_action,
-  create_any_agent_matcher, directly, permission, role, rules, through,
+  create_agent_ref, create_any_agent_matcher, directly, permission, role, rules,
+  through,
 }
+import dream_uuid.{namespace_url}
 import gleam/option.{None}
 
 pub fn paths() -> Verdict {
+  // A fixture for the stable UUID loaded by the harness.
+  let indexer = create_agent_ref(namespace_url)
   let member = role("member")
   let policy =
     rules()
     |> allow(directly(member), to: permission("read"))
-    |> allow(through(member, "indexer"), to: permission("read"))
+    |> allow(through(member, indexer), to: permission("read"))
     |> allow(member, to: permission("list"))
     |> allow(create_any_agent_matcher(member), to: permission("list"))
   let person = Principal("sam", "studio", ["member"])
-  let actor = Actor(ForPerson(person), ["indexer"])
+  let actor = Actor(ForPerson(person), [indexer])
   authorize_action(policy, actor, Action("read", "studio", None))
   // -> Allow
 }
@@ -89,14 +93,17 @@ fn is_personal(actor: Actor, action: Action(String)) -> Bool {
 ```gleam
 import dream_access.{
   type Verdict, Action, Actor, AsItself, Principal, allow, authorize_action,
-  itself, permission, rules,
+  create_agent_ref, itself, permission, rules,
 }
+import dream_uuid.{namespace_url}
 import gleam/option.{None}
 
 pub fn self() -> Verdict {
-  let policy = rules() |> allow(itself("indexer"), to: permission("list"))
+  // A fixture for the stable UUID loaded by the harness.
+  let indexer = create_agent_ref(namespace_url)
+  let policy = rules() |> allow(itself(indexer), to: permission("list"))
   let sponsor = Principal("sam", "studio", [])
-  let actor = Actor(AsItself("indexer", "studio", [sponsor]), [])
+  let actor = Actor(AsItself(indexer, "studio", [sponsor]), [])
   authorize_action(policy, actor, Action("list", "studio", None))
   // -> Allow
 }
@@ -143,17 +150,20 @@ A permission naming an agent and operation still requires its role, ownership an
 ```gleam
 import dream_access.{
   type Verdict, Action, Actor, AsksFirst, ForPerson, Principal, allow,
-  authorize_action, permission, role, rules, set_agent_default,
+  authorize_action, create_agent_ref, permission, role, rules, set_agent_default,
 }
+import dream_uuid.{namespace_url}
 import gleam/option.{None}
 
 pub fn delegation() -> Verdict {
+  // A fixture for the stable UUID loaded by the harness.
+  let assistant = create_agent_ref(namespace_url)
   let policy =
     rules()
     |> set_agent_default(AsksFirst(role("reviewer")))
     |> allow(role("member"), to: permission("read"))
   let person = Principal("sam", "studio", ["member"])
-  let actor = Actor(ForPerson(person), ["assistant"])
+  let actor = Actor(ForPerson(person), [assistant])
   authorize_action(policy, actor, Action("read", "studio", None))
   // -> Ask(AnsweredBy(role("reviewer")))
 }
@@ -291,5 +301,55 @@ pub fn versions() -> Result(Verdict, Error(RuleFault)) {
   use restored <- try(deserialize_rules(saved, using: names))
   let actor = Actor(ForPerson(Principal("lee", "lab", [])), [])
   Ok(authorize_action(restored, actor, Action("purchase", "lab", None)))
+}
+```
+
+Use authorize_with_audit instead of a separate verdict check when recording evidence. Keep the full record private and store the policy snapshot identity alongside it. MatchedRule positions follow the newest-first order of saved entries. The actor path can extend beyond the deciding link. Combined records preserve both review sources. For tests, pass only the comparison to the reporter. Equal summaries in a Different result mean the private values differed.
+
+### Retain the deciding rule <a href="https://github.com/TrustBound/dream_access/blob/1.0.0/test/snippets/audit.gleam"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a>
+
+```gleam
+import dream_access.{
+  type AuditRecord, Action, Actor, ForPerson, Principal, allow,
+  authorize_with_audit, permission, role, rules,
+}
+import gleam/option.{None}
+
+pub fn audit() -> AuditRecord(String) {
+  let policy = rules() |> allow(role("reviewer"), to: permission("read"))
+  let actor = Actor(ForPerson(Principal("lee", "lab", ["reviewer"])), [])
+  authorize_with_audit(policy, actor, Action("read", "lab", None))
+}
+```
+
+### Compare private decisions safely <a href="https://github.com/TrustBound/dream_access/blob/1.0.0/test/snippets/comparisons.gleam"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a>
+
+```gleam
+import dream_access.{type AuditRecord, Allow, MatchedRule, role}
+import dream_access/testing.{type Comparison, match_basis, match_verdict}
+
+pub fn comparisons(
+  record: AuditRecord(operation),
+) -> #(Comparison, Comparison) {
+  #(
+    match_verdict(record.verdict, Allow),
+    match_basis(record.basis, MatchedRule(0, role("reviewer"), [])),
+  )
+}
+```
+
+Pass an opaque AgentRef to through, itself and every actor path. Load its UUID from trusted registration data and keep the identifier stable when the display name changes. Never derive the ID from a label. Reject unknown or retired identities before constructing an actor. Stored rules now include the UUIDs of their agent matchers. Re-author old name-only agent rules against verified identities before loading them. Ordinary role references keep their wire form.
+
+### Use a stable agent reference <a href="https://github.com/TrustBound/dream_access/blob/1.0.0/test/snippets/identity.gleam"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a>
+
+```gleam
+import dream_access.{
+  type Matcher, anyone, create_agent_ref, get_agent_id, through,
+}
+import dream_uuid.{type Uuid}
+
+pub fn identity(stored_id: Uuid) -> #(Matcher, Uuid) {
+  let support = create_agent_ref(stored_id)
+  #(through(anyone(), support), get_agent_id(support))
 }
 ```
