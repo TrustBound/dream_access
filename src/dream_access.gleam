@@ -2,7 +2,8 @@
 //// Supply current identities, grants and ownership from a trusted source.
 //// A verdict authorizes no later write without a fresh check.
 
-import gleam/option.{type Option}
+import gleam/list.{all, append, contains, fold, last}
+import gleam/option.{type Option, Some}
 
 /// The authenticated person and their current organization membership.
 pub type Principal {
@@ -62,6 +63,14 @@ pub opaque type Rules(operation) {
   Rules(entries: List(Entry(operation)))
 }
 
+/// Permission or a safe explanation for the caller.
+pub type Verdict {
+  /// The request matches and no refusal applies.
+  Allow
+  /// A refusal never includes an identifier, role or resource value.
+  Deny(reason: String)
+}
+
 type Entry(operation) {
   Entry(matcher: Matcher, permission: Permission(operation), effect: Effect)
 }
@@ -69,6 +78,16 @@ type Entry(operation) {
 type Effect {
   Permit
   Refuse
+}
+
+type Finding {
+  Unmatched
+  Permitted
+  Refused
+}
+
+type Check(operation) {
+  Check(actor: Actor, action: Action(operation), result: Finding)
 }
 
 /// Begin with an empty list. Missing permission always refuses the action.
@@ -442,4 +461,229 @@ pub fn deny(
   to permission: Permission(operation),
 ) -> Rules(operation) {
   Rules([Entry(who, permission, Refuse), ..rules.entries])
+}
+
+/// Check the current authority and every delegation against the same rule set.
+/// A person must hold the permission before an agent can exercise it.
+///
+/// ### Check an operation <a href="https://github.com/TrustBound/dream_access/blob/1.0.0/test/snippets/basic.gleam"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a>
+///
+/// ```gleam
+/// import dream_access.{
+///   type Verdict, Action, Actor, ForPerson, Principal, allow, anyone,
+///   authorize_action, deny, permission, role, rules,
+/// }
+/// import gleam/option.{None}
+///
+/// type Operation {
+///   Read
+/// }
+///
+/// pub fn basic() -> Verdict {
+///   let policy =
+///     rules()
+///     |> allow(anyone(), to: permission(Read))
+///     |> deny(role("guest"), to: permission(Read))
+///   let person = Principal("sam", "studio", ["guest"])
+///   authorize_action(
+///     policy,
+///     Actor(ForPerson(person), []),
+///     Action(Read, "studio", None),
+///   )
+///   // -> Deny("An explicit deny rule applies.")
+/// }
+/// ```
+pub fn authorize_action(
+  rules: Rules(operation),
+  actor: Actor,
+  action: Action(operation),
+) -> Verdict {
+  case is_scoped(actor, action.organization) {
+    False -> Deny("Supply current authority for this organization.")
+    True -> authorize_path(rules, actor, action)
+  }
+}
+
+fn is_scoped(actor: Actor, organization: String) -> Bool {
+  case actor.authority, actor.through {
+    ForPerson(person), _ -> person.organization == organization
+    StandingInFor(_, _), [] -> False
+    StandingInFor(person, _), _ -> person.organization == organization
+    AsItself(_, _, []), _ -> False
+    AsItself(_, name, sponsors), _ -> is_sponsored(name, sponsors, organization)
+  }
+}
+
+fn is_sponsored(
+  name: String,
+  sponsors: List(Principal),
+  organization: String,
+) -> Bool {
+  name == organization && all(sponsors, is_member(_, organization))
+}
+
+fn is_member(person: Principal, organization: String) -> Bool {
+  person.organization == organization
+}
+
+fn authorize_path(
+  rules: Rules(operation),
+  actor: Actor,
+  action: Action(operation),
+) -> Verdict {
+  case actor.authority, actor.through {
+    AsItself(_, _, _), _ -> authorize_one(rules, actor, action)
+    _, [] -> authorize_one(rules, actor, action)
+    ForPerson(person), _ -> authorize_delegation(rules, actor, person, action)
+    StandingInFor(person, _), _ ->
+      authorize_delegation(rules, actor, person, action)
+  }
+}
+
+fn authorize_delegation(
+  rules: Rules(operation),
+  actor: Actor,
+  person: Principal,
+  action: Action(operation),
+) -> Verdict {
+  let direct = authorize_one(rules, Actor(ForPerson(person), []), action)
+  authorize_links(
+    actor.through,
+    Actor(actor.authority, []),
+    direct,
+    rules,
+    action,
+  )
+}
+
+fn authorize_links(
+  remaining: List(String),
+  previous: Actor,
+  decision: Verdict,
+  rules: Rules(operation),
+  action: Action(operation),
+) -> Verdict {
+  case decision, remaining {
+    Deny(_), _ -> decision
+    Allow, [] -> Allow
+    Allow, [name, ..rest] ->
+      authorize_link(
+        Actor(previous.authority, append(previous.through, [name])),
+        rest,
+        rules,
+        action,
+      )
+  }
+}
+
+fn authorize_link(
+  current: Actor,
+  rest: List(String),
+  rules: Rules(operation),
+  action: Action(operation),
+) -> Verdict {
+  let decision = authorize_one(rules, current, action)
+  authorize_links(rest, current, decision, rules, action)
+}
+
+fn authorize_one(
+  rules: Rules(operation),
+  actor: Actor,
+  action: Action(operation),
+) -> Verdict {
+  let check = fold(rules.entries, Check(actor, action, Unmatched), apply_entry)
+  finding_to_verdict(check.result, actor.through)
+}
+
+fn finding_to_verdict(result: Finding, path: List(String)) -> Verdict {
+  case result, path {
+    Refused, _ -> Deny("An explicit deny rule applies.")
+    Permitted, _ -> Allow
+    Unmatched, [] -> Deny("Add an allow rule for this authority and operation.")
+    Unmatched, _ ->
+      Deny("Add an allow rule with through for this agent and operation.")
+  }
+}
+
+fn apply_entry(
+  check: Check(operation),
+  entry: Entry(operation),
+) -> Check(operation) {
+  case match_entry(check, entry) {
+    False -> check
+    True -> Check(..check, result: apply_effect(check.result, entry.effect))
+  }
+}
+
+fn apply_effect(previous: Finding, effect: Effect) -> Finding {
+  case previous, effect {
+    Refused, _ -> Refused
+    _, Refuse -> Refused
+    _, Permit -> Permitted
+  }
+}
+
+fn match_entry(check: Check(operation), entry: Entry(operation)) -> Bool {
+  entry.permission.operation == check.action.operation
+  && match_request(check, entry)
+}
+
+fn match_request(check: Check(operation), entry: Entry(operation)) -> Bool {
+  match_actor(entry.matcher, check.actor, check.action.owner)
+  && all(entry.permission.conditions, match_condition(_, check))
+}
+
+fn match_condition(
+  condition: fn(Actor, Action(operation)) -> Bool,
+  check: Check(operation),
+) -> Bool {
+  condition(check.actor, check.action)
+}
+
+fn match_actor(matcher: Matcher, actor: Actor, owner: Option(String)) -> Bool {
+  case actor.authority {
+    AsItself(agent, _, _) -> matcher == Itself(agent)
+    ForPerson(person) -> match_path(matcher, person, owner, actor.through)
+    StandingInFor(person, _) ->
+      match_path(matcher, person, owner, actor.through)
+  }
+}
+
+fn match_path(
+  matcher: Matcher,
+  person: Principal,
+  owner: Option(String),
+  path: List(String),
+) -> Bool {
+  case matcher, path {
+    Directly(subject), [] -> match_person(subject, person, owner)
+    Through(subject, name), [_, ..] ->
+      match_agent(subject, name, person, owner, path)
+    ThroughAny(subject), [_, ..] -> match_person(subject, person, owner)
+    _, [] -> match_person(matcher, person, owner)
+    _, _ -> False
+  }
+}
+
+fn match_agent(
+  matcher: Matcher,
+  agent: String,
+  person: Principal,
+  owner: Option(String),
+  path: List(String),
+) -> Bool {
+  last(path) == Ok(agent) && match_person(matcher, person, owner)
+}
+
+fn match_person(
+  matcher: Matcher,
+  person: Principal,
+  owner: Option(String),
+) -> Bool {
+  case matcher {
+    Anyone -> True
+    Role(name) -> contains(person.roles, name)
+    Owner -> owner == Some(person.id)
+    _ -> False
+  }
 }

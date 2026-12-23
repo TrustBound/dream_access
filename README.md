@@ -1,2 +1,65 @@
-# dream_access
-Typed authorization rules for people and agents in Gleam.
+# Dream Access
+
+## What is Dream Access?
+
+Dream Access evaluates typed permissions for people and agents. The caller supplies verified facts and decides how to act on the verdict. No server, account service or database starts.
+
+## Features
+
+- Scope roles and ownership by organization.
+- Check a person and each delegation in order.
+- Deny unmatched operations and respect explicit denials in any order.
+
+## A Quick Example
+
+### Check an operation <a href="https://github.com/TrustBound/dream_access/blob/1.0.0/test/snippets/basic.gleam"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a> <a href="https://github.com/TrustBound/dream_access/blob/1.0.0/docs/guides/getting-started.md#check-an-operation-"><img align="right" alt="Guide: Getting started with Dream Access" title="Guide: Getting started with Dream Access" src="https://img.shields.io/badge/%F0%9F%93%96_read-guide-blue.svg?style=flat-square"></a>
+
+```gleam
+import dream_access.{
+  type Verdict, Action, Actor, ForPerson, Principal, allow, anyone,
+  authorize_action, deny, permission, role, rules,
+}
+import gleam/option.{None}
+
+type Operation {
+  Read
+}
+
+pub fn basic() -> Verdict {
+  let policy =
+    rules()
+    |> allow(anyone(), to: permission(Read))
+    |> deny(role("guest"), to: permission(Read))
+  let person = Principal("sam", "studio", ["guest"])
+  authorize_action(
+    policy,
+    Actor(ForPerson(person), []),
+    Action(Read, "studio", None),
+  )
+  // -> Deny("An explicit deny rule applies.")
+}
+```
+
+## Installation
+
+The first release is in development. Check out the release branch and run `make check` in the repository. After publication, install the package with `gleam add dream_access`.
+
+## Guides
+
+[Getting started](docs/guides/getting-started.md) explains the example and its assumptions.
+
+## Requirements
+
+CI uses Gleam 1.19.2 and Erlang/OTP 28 with native coverage. The library uses only the Gleam standard library at runtime.
+
+## About Dream
+
+Part of the [Dream](https://github.com/TrustBound/dream) family of open-source Gleam packages, maintained by the Dream Team.
+
+## Contributing
+
+Read [Contributing](CONTRIBUTING.md) and the [generated instructions](AGENTS.md).
+
+## License
+
+[MIT](LICENSE)
