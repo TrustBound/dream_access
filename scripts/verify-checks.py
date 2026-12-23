@@ -14,6 +14,19 @@ def expect_failure(root, problem, marker):
     print(f"Detected {problem}")
 
 
+def reject_string_agent(root, problem, expression):
+    source = root / "src/invalid_reference.gleam"
+    source.write_text("import dream_access\n"
+                      f"pub fn invalid() {{ {expression} }}\n")
+    result = subprocess.run(["gleam", "check"], cwd=root, text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    markers = ("Type mismatch", "AgentRef", "String")
+    if not result.returncode or not all(marker in result.stdout for marker in markers):
+        raise SystemExit(f"Unexpected result for {problem}\n{result.stdout}")
+    source.unlink()
+    print(f"Detected {problem}")
+
+
 def main():
     package = tomllib.loads(Path("gleam.toml").read_text())["name"]
     with tempfile.TemporaryDirectory() as directory:
@@ -34,6 +47,16 @@ def main():
         readme.write_text(original.replace("// ->", "// stale ->", 1))
         expect_failure(copy, "a stale example", "README.md:")
         readme.write_text(original)
+
+        reject_string_agent(copy, "a string delegation matcher",
+                            'dream_access.through(dream_access.anyone(), "support")')
+        reject_string_agent(copy, "a string self matcher",
+                            'dream_access.itself("support")')
+        reject_string_agent(copy, "a string self identity",
+                            'dream_access.AsItself("support", "org", [])')
+        reject_string_agent(copy, "a string path",
+                            'dream_access.Actor(dream_access.ForPerson('
+                            'dream_access.Principal("lee", "org", [])), ["support"])')
 
         internal = copy / "src" / package / "internal"
         internal.mkdir(parents=True, exist_ok=True)

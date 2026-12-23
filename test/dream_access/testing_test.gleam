@@ -2,7 +2,8 @@
 
 import dream_access.{
   Allow, AnsweredBy, Ask, ByPolicy, Combined, DefaultReview, Deny, InvalidScope,
-  MatchedRule, Outstanding, ReviewPolicyRef, Unmatched, anyone, role,
+  MatchedRule, Outstanding, ReviewPolicyRef, Unmatched, anyone, create_agent_ref,
+  role,
 }
 import dream_access/testing.{
   Allowed, Different, Matched, ModeReview, NoMatch, OutOfScope, PolicyRequired,
@@ -11,6 +12,7 @@ import dream_access/testing.{
 import dream_test/matchers.{be_equal, or_fail_with, should}
 import dream_test/suite.{type TestSuite}
 import dream_test/unit.{describe, it}
+import dream_uuid.{namespace_oid, namespace_url}
 import snippets/audit.{audit}
 import snippets/comparisons.{comparisons}
 
@@ -96,7 +98,8 @@ pub fn tests() -> TestSuite {
     }),
     it("show the deciding position without the matcher", fn() {
       // Arrange
-      let actual_value = MatchedRule(2, role("secret"), ["private"])
+      let actual_value =
+        MatchedRule(2, role("secret"), [create_agent_ref(namespace_url)])
       let expected_value = Unmatched([])
 
       // Act
@@ -112,8 +115,8 @@ pub fn tests() -> TestSuite {
     }),
     it("compare exact paths without printing them", fn() {
       // Arrange
-      let actual_value = Unmatched(["secret"])
-      let expected_value = Unmatched(["private"])
+      let actual_value = Unmatched([create_agent_ref(namespace_oid)])
+      let expected_value = Unmatched([create_agent_ref(namespace_url)])
 
       // Act
       let actual = match_basis(actual_value, expected_value)
@@ -131,7 +134,7 @@ pub fn tests() -> TestSuite {
       let actual_value =
         Combined(
           MatchedRule(3, anyone(), []),
-          DefaultReview(role("secret"), ["private"]),
+          DefaultReview(role("secret"), [create_agent_ref(namespace_url)]),
         )
       let expected_value = InvalidScope
 

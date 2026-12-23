@@ -4,6 +4,7 @@
 
 ### Added
 
+- Use opaque UUID-backed AgentRef values for agent matchers, actor paths and audit evidence. Reject changed or missing agent bindings in saved rules.
 - Capture the deciding rule and acting path with the verdict and compare policy results without exposing private values.
 - Persist exact review-policy references alongside reviewer matchers and reject unregistered versions on save and load.
 - Compile the accountable actor and every current reader into separate predicates for one store query.

@@ -1,21 +1,22 @@
 //// Exercise authorization only through the public interface.
 
 import dream_access.{
-  type Action, type Actor, type AudienceAccess, type Principal,
-  type ReaderAccess, type ReviewPolicyRef, type RuleFault, type RuleNames,
-  type Rules, type Verdict, Action, Actor, AllRows, Allow, AmbiguousReference,
-  AnsweredBy, AsItself, Ask, AsksFirst, AuditRecord, ByPolicy, CodeOnlyCondition,
-  Combined, DefaultReview, Deny, ForPerson, FullAccess, GrantId, Inherits,
-  InvalidRuleJson, InvalidRuleShape, InvalidScope, MatchedRule, MatcherName,
-  NeedsRule, NoAccess, NoAudience, OperationName, Outstanding, OwnAccess,
-  OwnedRows, Principal, Queryable, RequiresItem, ReviewPolicyRef, SharedAccess,
-  StandingInFor, UnknownApproval, UnknownEffect, UnknownMode, UnknownReference,
-  Unmatched, UnregisteredPolicy, UnregisteredValue, add_approval,
-  add_review_policy, allow, anyone, ask, authorize_access, authorize_action,
-  authorize_audience, authorize_with_audit, create_any_agent_matcher,
+  type Action, type Actor, type AgentRef, type AudienceAccess, type Matcher,
+  type Principal, type ReaderAccess, type ReviewPolicyRef, type RuleFault,
+  type RuleNames, type Rules, type Verdict, Action, Actor, AgentBindingChanged,
+  AllRows, Allow, AmbiguousReference, AnsweredBy, AsItself, Ask, AsksFirst,
+  AuditRecord, ByPolicy, CodeOnlyCondition, Combined, DefaultReview, Deny,
+  ForPerson, FullAccess, GrantId, Inherits, InvalidAgentId, InvalidRuleJson,
+  InvalidRuleShape, InvalidScope, MatchedRule, MatcherName, NeedsRule, NoAccess,
+  NoAudience, OperationName, Outstanding, OwnAccess, OwnedRows, Principal,
+  Queryable, RequiresItem, ReviewPolicyRef, SharedAccess, StandingInFor,
+  UnknownApproval, UnknownEffect, UnknownMode, UnknownReference, Unmatched,
+  UnregisteredPolicy, UnregisteredValue, add_approval, add_review_policy, allow,
+  anyone, ask, authorize_access, authorize_action, authorize_audience,
+  authorize_with_audit, create_agent_ref, create_any_agent_matcher,
   create_review_requirement, create_rule_names, deny, deserialize_rules,
-  directly, get_agent_default, itself, owner, permission, role, rules,
-  serialize_rules, set_agent_default, through, validate_access, when,
+  directly, get_agent_default, get_agent_id, itself, owner, permission, role,
+  rules, serialize_rules, set_agent_default, through, validate_access, when,
 }
 import dream_access/testing_test
 import dream_errors.{type Error, Invalid}
@@ -25,6 +26,7 @@ import dream_test/reporters/bdd
 import dream_test/runner.{exit_on_failure, results_reporters, run}
 import dream_test/suite.{type TestSuite}
 import dream_test/unit.{describe, it}
+import dream_uuid.{WrongLength, from_bit_array, namespace_oid, namespace_url}
 import gleam/dynamic/decode.{DecodeError}
 import gleam/json.{UnableToDecode, UnexpectedEndOfInput}
 import gleam/list.{all, any, contains, fold}
@@ -35,6 +37,7 @@ import snippets/audit.{audit}
 import snippets/basic.{basic}
 import snippets/condition.{condition}
 import snippets/delegation.{delegation}
+import snippets/identity.{identity}
 import snippets/paths.{paths}
 import snippets/policy.{policy}
 import snippets/queryable.{queryable}
@@ -65,6 +68,7 @@ pub fn main() {
     audience_tests(),
     version_tests(),
     audit_tests(),
+    identity_tests(),
     testing_test.tests(),
   ])
   |> results_reporters([bdd.new()])
@@ -312,7 +316,7 @@ pub fn tests() -> TestSuite {
       // Arrange
       let policy = rules() |> allow(role("editor"), to: permission(Read))
       let person = Principal("lee", "lab", ["editor"])
-      let actor = Actor(ForPerson(person), ["reader"])
+      let actor = Actor(ForPerson(person), [reader_ref()])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -332,7 +336,7 @@ pub fn tests() -> TestSuite {
       // Arrange
       let policy = rules() |> allow(directly(anyone()), to: permission(Read))
       let person = Principal("lee", "lab", ["editor"])
-      let actor = Actor(ForPerson(person), ["reader"])
+      let actor = Actor(ForPerson(person), [reader_ref()])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -353,9 +357,9 @@ pub fn tests() -> TestSuite {
       let policy =
         rules()
         |> allow(role("editor"), to: permission(Read))
-        |> allow(through(role("editor"), "reader"), to: permission(Read))
+        |> allow(through(role("editor"), reader_ref()), to: permission(Read))
       let person = Principal("lee", "lab", ["editor"])
-      let actor = Actor(ForPerson(person), ["reader"])
+      let actor = Actor(ForPerson(person), [reader_ref()])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -374,9 +378,9 @@ pub fn tests() -> TestSuite {
       let policy =
         rules()
         |> allow(role("editor"), to: permission(Read))
-        |> allow(through(role("editor"), "reader"), to: permission(Read))
+        |> allow(through(role("editor"), reader_ref()), to: permission(Read))
       let person = Principal("lee", "lab", ["editor"])
-      let actor = Actor(ForPerson(person), ["writer"])
+      let actor = Actor(ForPerson(person), [writer_ref()])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -393,9 +397,9 @@ pub fn tests() -> TestSuite {
     it("prevent a grant to an agent expanding personal authority", fn() {
       // Arrange
       let policy =
-        rules() |> allow(through(anyone(), "reader"), to: permission(Read))
+        rules() |> allow(through(anyone(), reader_ref()), to: permission(Read))
       let person = Principal("lee", "lab", ["editor"])
-      let actor = Actor(ForPerson(person), ["reader"])
+      let actor = Actor(ForPerson(person), [reader_ref()])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -414,10 +418,10 @@ pub fn tests() -> TestSuite {
       let policy =
         rules()
         |> allow(role("editor"), to: permission(Read))
-        |> allow(through(role("editor"), "reader"), to: permission(Read))
+        |> allow(through(role("editor"), reader_ref()), to: permission(Read))
         |> deny(role("editor"), to: permission(Read))
       let person = Principal("lee", "lab", ["editor"])
-      let actor = Actor(ForPerson(person), ["reader"])
+      let actor = Actor(ForPerson(person), [reader_ref()])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -436,11 +440,11 @@ pub fn tests() -> TestSuite {
       let policy =
         rules()
         |> allow(role("editor"), to: permission(Read))
-        |> allow(through(role("editor"), "reader"), to: permission(Read))
-        |> allow(through(anyone(), "helper"), to: permission(Read))
-        |> deny(through(anyone(), "helper"), to: permission(Read))
+        |> allow(through(role("editor"), reader_ref()), to: permission(Read))
+        |> allow(through(anyone(), helper_ref()), to: permission(Read))
+        |> deny(through(anyone(), helper_ref()), to: permission(Read))
       let person = Principal("lee", "lab", ["editor"])
-      let actor = Actor(ForPerson(person), ["reader", "helper"])
+      let actor = Actor(ForPerson(person), [reader_ref(), helper_ref()])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -459,9 +463,9 @@ pub fn tests() -> TestSuite {
       let policy =
         rules()
         |> allow(role("editor"), to: permission(Read))
-        |> allow(through(role("editor"), "reader"), to: permission(Read))
+        |> allow(through(role("editor"), reader_ref()), to: permission(Read))
       let person = Principal("lee", "lab", ["editor"])
-      let actor = Actor(ForPerson(person), ["helper", "reader"])
+      let actor = Actor(ForPerson(person), [helper_ref(), reader_ref()])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -482,10 +486,10 @@ pub fn tests() -> TestSuite {
       let policy =
         rules()
         |> allow(role("editor"), to: permission(Read))
-        |> allow(through(role("editor"), "reader"), to: permission(Read))
-        |> allow(through(anyone(), "helper"), to: permission(Read))
+        |> allow(through(role("editor"), reader_ref()), to: permission(Read))
+        |> allow(through(anyone(), helper_ref()), to: permission(Read))
       let person = Principal("lee", "lab", ["editor"])
-      let actor = Actor(ForPerson(person), ["reader", "helper"])
+      let actor = Actor(ForPerson(person), [reader_ref(), helper_ref()])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -506,7 +510,7 @@ pub fn tests() -> TestSuite {
         |> allow(role("editor"), to: permission(Read))
         |> allow(create_any_agent_matcher(anyone()), to: permission(Read))
       let person = Principal("lee", "lab", ["editor"])
-      let actor = Actor(ForPerson(person), ["reader"])
+      let actor = Actor(ForPerson(person), [reader_ref()])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -522,8 +526,8 @@ pub fn tests() -> TestSuite {
     }),
     it("refuse an independent agent without current sponsors", fn() {
       // Arrange
-      let policy = rules() |> allow(itself("scanner"), to: permission(Read))
-      let actor = Actor(AsItself("scanner", "lab", []), [])
+      let policy = rules() |> allow(itself(scanner_ref()), to: permission(Read))
+      let actor = Actor(AsItself(scanner_ref(), "lab", []), [])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -539,9 +543,9 @@ pub fn tests() -> TestSuite {
     }),
     it("refuse a foreign sponsor", fn() {
       // Arrange
-      let policy = rules() |> allow(itself("scanner"), to: permission(Read))
+      let policy = rules() |> allow(itself(scanner_ref()), to: permission(Read))
       let person = Principal("lee", "other", [])
-      let actor = Actor(AsItself("scanner", "lab", [person]), [])
+      let actor = Actor(AsItself(scanner_ref(), "lab", [person]), [])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -555,11 +559,11 @@ pub fn tests() -> TestSuite {
     }),
     it("refuse a sponsor list containing a foreign member", fn() {
       // Arrange
-      let policy = rules() |> allow(itself("scanner"), to: permission(Read))
+      let policy = rules() |> allow(itself(scanner_ref()), to: permission(Read))
       let person = Principal("lee", "lab", ["editor"])
       let actor =
         Actor(
-          AsItself("scanner", "lab", [person, Principal("pat", "other", [])]),
+          AsItself(scanner_ref(), "lab", [person, Principal("pat", "other", [])]),
           [],
         )
       let action = Action(Read, "lab", Some("lee"))
@@ -577,9 +581,9 @@ pub fn tests() -> TestSuite {
     }),
     it("deny an independent agent in a different organization", fn() {
       // Arrange
-      let policy = rules() |> allow(itself("scanner"), to: permission(Read))
+      let policy = rules() |> allow(itself(scanner_ref()), to: permission(Read))
       let person = Principal("lee", "lab", ["editor"])
-      let actor = Actor(AsItself("scanner", "lab", [person]), [])
+      let actor = Actor(AsItself(scanner_ref(), "lab", [person]), [])
       let action = Action(Read, "other", None)
 
       // Act
@@ -597,7 +601,7 @@ pub fn tests() -> TestSuite {
       // Arrange
       let policy = rules() |> allow(role("editor"), to: permission(Read))
       let person = Principal("lee", "lab", ["editor"])
-      let actor = Actor(AsItself("scanner", "lab", [person]), [])
+      let actor = Actor(AsItself(scanner_ref(), "lab", [person]), [])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -613,9 +617,9 @@ pub fn tests() -> TestSuite {
     }),
     it("permit a named agent on its own authority", fn() {
       // Arrange
-      let policy = rules() |> allow(itself("scanner"), to: permission(Read))
+      let policy = rules() |> allow(itself(scanner_ref()), to: permission(Read))
       let person = Principal("lee", "lab", ["editor"])
-      let actor = Actor(AsItself("scanner", "lab", [person]), [])
+      let actor = Actor(AsItself(scanner_ref(), "lab", [person]), [])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -631,9 +635,9 @@ pub fn tests() -> TestSuite {
     }),
     it("refuse a different independent agent", fn() {
       // Arrange
-      let policy = rules() |> allow(itself("scanner"), to: permission(Read))
+      let policy = rules() |> allow(itself(scanner_ref()), to: permission(Read))
       let person = Principal("lee", "lab", ["editor"])
-      let actor = Actor(AsItself("other", "lab", [person]), [])
+      let actor = Actor(AsItself(other_ref(), "lab", [person]), [])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -652,7 +656,7 @@ pub fn tests() -> TestSuite {
       let policy =
         rules()
         |> allow(role("editor"), to: permission(Read))
-        |> allow(through(role("editor"), "reader"), to: permission(Read))
+        |> allow(through(role("editor"), reader_ref()), to: permission(Read))
       let person = Principal("lee", "lab", ["editor"])
       let actor = Actor(StandingInFor(person, GrantId("active")), [])
       let action = Action(Read, "lab", Some("lee"))
@@ -673,9 +677,10 @@ pub fn tests() -> TestSuite {
       let policy =
         rules()
         |> allow(role("editor"), to: permission(Read))
-        |> allow(through(role("editor"), "reader"), to: permission(Read))
+        |> allow(through(role("editor"), reader_ref()), to: permission(Read))
       let person = Principal("lee", "lab", ["editor"])
-      let actor = Actor(StandingInFor(person, GrantId("active")), ["reader"])
+      let actor =
+        Actor(StandingInFor(person, GrantId("active")), [reader_ref()])
       let action = Action(Read, "other", None)
 
       // Act
@@ -694,9 +699,10 @@ pub fn tests() -> TestSuite {
       let policy =
         rules()
         |> allow(role("editor"), to: permission(Read))
-        |> allow(through(role("editor"), "reader"), to: permission(Read))
+        |> allow(through(role("editor"), reader_ref()), to: permission(Read))
       let person = Principal("lee", "lab", ["editor"])
-      let actor = Actor(StandingInFor(person, GrantId("active")), ["reader"])
+      let actor =
+        Actor(StandingInFor(person, GrantId("active")), [reader_ref()])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -715,14 +721,17 @@ pub fn tests() -> TestSuite {
       let policy =
         rules()
         |> allow(role("editor"), to: permission(Read))
-        |> allow(through(role("editor"), "reader"), to: permission(Read))
+        |> allow(through(role("editor"), reader_ref()), to: permission(Read))
         |> allow(
-          through(anyone(), "helper"),
+          through(anyone(), helper_ref()),
           to: when(permission(Read), has_delegation),
         )
       let person = Principal("lee", "lab", ["editor"])
       let actor =
-        Actor(StandingInFor(person, GrantId("active")), ["reader", "helper"])
+        Actor(StandingInFor(person, GrantId("active")), [
+          reader_ref(),
+          helper_ref(),
+        ])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -741,14 +750,17 @@ pub fn tests() -> TestSuite {
       let policy =
         rules()
         |> allow(role("editor"), to: permission(Read))
-        |> allow(through(role("editor"), "reader"), to: permission(Read))
+        |> allow(through(role("editor"), reader_ref()), to: permission(Read))
         |> allow(
-          through(anyone(), "helper"),
+          through(anyone(), helper_ref()),
           to: when(permission(Read), has_delegation),
         )
       let person = Principal("lee", "lab", ["editor"])
       let actor =
-        Actor(StandingInFor(person, GrantId("other")), ["reader", "helper"])
+        Actor(StandingInFor(person, GrantId("other")), [
+          reader_ref(),
+          helper_ref(),
+        ])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -1005,9 +1017,9 @@ pub fn tests() -> TestSuite {
           anyone(),
           to: add_approval(permission(Read), ask(answered_by: role("reviewer"))),
         )
-        |> allow(through(anyone(), "reader"), to: permission(Read))
+        |> allow(through(anyone(), reader_ref()), to: permission(Read))
       let person = Principal("lee", "lab", ["editor"])
-      let actor = Actor(ForPerson(person), ["reader"])
+      let actor = Actor(ForPerson(person), [reader_ref()])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -1030,14 +1042,14 @@ pub fn tests() -> TestSuite {
           to: add_approval(permission(Read), ask(answered_by: role("reviewer"))),
         )
         |> allow(
-          through(anyone(), "reader"),
+          through(anyone(), reader_ref()),
           to: add_approval(
             permission(Read),
             create_review_requirement(policy: ReviewPolicyRef("audit", "v1")),
           ),
         )
       let person = Principal("lee", "lab", ["editor"])
-      let actor = Actor(ForPerson(person), ["reader"])
+      let actor = Actor(ForPerson(person), [reader_ref()])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -1064,9 +1076,9 @@ pub fn tests() -> TestSuite {
           anyone(),
           to: add_approval(permission(Read), ask(answered_by: role("reviewer"))),
         )
-        |> deny(through(anyone(), "reader"), to: permission(Read))
+        |> deny(through(anyone(), reader_ref()), to: permission(Read))
       let person = Principal("lee", "lab", ["editor"])
-      let actor = Actor(ForPerson(person), ["reader"])
+      let actor = Actor(ForPerson(person), [reader_ref()])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -1089,7 +1101,7 @@ pub fn tests() -> TestSuite {
           to: add_approval(permission(Read), ask(answered_by: role("reviewer"))),
         )
       let person = Principal("lee", "lab", ["editor"])
-      let actor = Actor(ForPerson(person), ["reader"])
+      let actor = Actor(ForPerson(person), [reader_ref()])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -1173,7 +1185,7 @@ fn mode_tests() -> TestSuite {
             to: when(permission(Read), is_guest),
           )
         let person = Principal("lee", "lab", ["editor"])
-        let actor = Actor(ForPerson(person), ["reader"])
+        let actor = Actor(ForPerson(person), [reader_ref()])
         let action = Action(Read, "lab", Some("lee"))
 
         // Act
@@ -1196,9 +1208,9 @@ fn mode_tests() -> TestSuite {
         rules()
         |> allow(directly(role("editor")), to: permission(Read))
         |> set_agent_default(Inherits)
-        |> allow(through(role("editor"), "reader"), to: permission(Read))
+        |> allow(through(role("editor"), reader_ref()), to: permission(Read))
       let person = Principal("lee", "lab", ["editor"])
-      let actor = Actor(ForPerson(person), ["reader"])
+      let actor = Actor(ForPerson(person), [reader_ref()])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -1221,9 +1233,9 @@ fn mode_tests() -> TestSuite {
           |> allow(role("editor"), to: permission(Read))
           |> set_agent_default(Inherits)
           |> deny(anyone(), to: when(permission(Read), is_guest))
-          |> allow(through(anyone(), "guest"), to: permission(Read))
+          |> allow(through(anyone(), guest_ref()), to: permission(Read))
         let person = Principal("lee", "lab", ["editor"])
-        let actor = Actor(ForPerson(person), ["guest"])
+        let actor = Actor(ForPerson(person), [guest_ref()])
         let action = Action(Read, "lab", Some("lee"))
 
         // Act
@@ -1251,9 +1263,9 @@ fn mode_tests() -> TestSuite {
             is_guest,
           ),
         )
-        |> allow(through(anyone(), "guest"), to: permission(Read))
+        |> allow(through(anyone(), guest_ref()), to: permission(Read))
       let person = Principal("lee", "lab", ["editor"])
-      let actor = Actor(ForPerson(person), ["guest"])
+      let actor = Actor(ForPerson(person), [guest_ref()])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -1273,9 +1285,9 @@ fn mode_tests() -> TestSuite {
         rules()
         |> allow(role("editor"), to: permission(Read))
         |> set_agent_default(Inherits)
-        |> allow(through(role("manager"), "reader"), to: permission(Read))
+        |> allow(through(role("manager"), reader_ref()), to: permission(Read))
       let person = Principal("lee", "lab", ["editor"])
-      let actor = Actor(ForPerson(person), ["reader"])
+      let actor = Actor(ForPerson(person), [reader_ref()])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -1297,9 +1309,9 @@ fn mode_tests() -> TestSuite {
         rules()
         |> allow(role("editor"), to: permission(Read))
         |> set_agent_default(Inherits)
-        |> allow(through(role("manager"), "reader"), to: permission(Edit))
+        |> allow(through(role("manager"), reader_ref()), to: permission(Edit))
       let person = Principal("lee", "lab", ["editor"])
-      let actor = Actor(ForPerson(person), ["reader"])
+      let actor = Actor(ForPerson(person), [reader_ref()])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -1323,7 +1335,7 @@ fn mode_tests() -> TestSuite {
         )
         |> set_agent_default(AsksFirst(role("reviewer")))
       let person = Principal("lee", "lab", ["editor"])
-      let actor = Actor(ForPerson(person), ["reader"])
+      let actor = Actor(ForPerson(person), [reader_ref()])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -1384,7 +1396,7 @@ fn mode_tests() -> TestSuite {
         |> set_agent_default(get_agent_default(saved))
         |> allow(role("editor"), to: permission(Read))
       let person = Principal("lee", "lab", ["editor"])
-      let actor = Actor(ForPerson(person), ["reader"])
+      let actor = Actor(ForPerson(person), [reader_ref()])
       let action = Action(Read, "lab", None)
 
       // Act
@@ -1406,7 +1418,7 @@ fn mode_tests() -> TestSuite {
         |> set_agent_default(Inherits)
         |> set_agent_default(NeedsRule)
       let person = Principal("lee", "lab", ["editor"])
-      let actor = Actor(ForPerson(person), ["reader"])
+      let actor = Actor(ForPerson(person), [reader_ref()])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -1429,7 +1441,7 @@ fn mode_tests() -> TestSuite {
         |> allow(role("editor"), to: permission(Read))
         |> set_agent_default(Inherits)
       let person = Principal("lee", "lab", ["editor"])
-      let actor = Actor(ForPerson(person), ["reader"])
+      let actor = Actor(ForPerson(person), [reader_ref()])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -1450,7 +1462,7 @@ fn mode_tests() -> TestSuite {
         |> allow(role("editor"), to: permission(Read))
         |> set_agent_default(AsksFirst(role("reviewer")))
       let person = Principal("lee", "lab", ["editor"])
-      let actor = Actor(ForPerson(person), ["reader"])
+      let actor = Actor(ForPerson(person), [reader_ref()])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -1470,9 +1482,9 @@ fn mode_tests() -> TestSuite {
         rules()
         |> allow(role("editor"), to: permission(Read))
         |> set_agent_default(AsksFirst(role("reviewer")))
-        |> allow(through(role("editor"), "reader"), to: permission(Read))
+        |> allow(through(role("editor"), reader_ref()), to: permission(Read))
       let person = Principal("lee", "lab", ["editor"])
-      let actor = Actor(ForPerson(person), ["reader"])
+      let actor = Actor(ForPerson(person), [reader_ref()])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -1492,9 +1504,9 @@ fn mode_tests() -> TestSuite {
         rules()
         |> allow(role("editor"), to: permission(Read))
         |> set_agent_default(Inherits)
-        |> deny(through(anyone(), "reader"), to: permission(Read))
+        |> deny(through(anyone(), reader_ref()), to: permission(Read))
       let person = Principal("lee", "lab", ["editor"])
-      let actor = Actor(ForPerson(person), ["reader"])
+      let actor = Actor(ForPerson(person), [reader_ref()])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -1514,9 +1526,9 @@ fn mode_tests() -> TestSuite {
         rules()
         |> allow(role("editor"), to: permission(Read))
         |> set_agent_default(AsksFirst(role("reviewer")))
-        |> deny(through(anyone(), "reader"), to: permission(Read))
+        |> deny(through(anyone(), reader_ref()), to: permission(Read))
       let person = Principal("lee", "lab", ["editor"])
-      let actor = Actor(ForPerson(person), ["reader"])
+      let actor = Actor(ForPerson(person), [reader_ref()])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -1537,7 +1549,7 @@ fn mode_tests() -> TestSuite {
         |> allow(role("editor"), to: permission(Read))
         |> set_agent_default(AsksFirst(role("reviewer")))
       let person = Principal("lee", "lab", [])
-      let actor = Actor(ForPerson(person), ["reader"])
+      let actor = Actor(ForPerson(person), [reader_ref()])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -1558,7 +1570,7 @@ fn mode_tests() -> TestSuite {
         |> allow(role("editor"), to: permission(Read))
         |> set_agent_default(Inherits)
       let person = Principal("lee", "lab", [])
-      let actor = Actor(ForPerson(person), ["reader"])
+      let actor = Actor(ForPerson(person), [reader_ref()])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -1579,7 +1591,7 @@ fn mode_tests() -> TestSuite {
         |> allow(directly(role("editor")), to: permission(Read))
         |> set_agent_default(Inherits)
       let person = Principal("lee", "lab", ["editor"])
-      let actor = Actor(ForPerson(person), ["reader"])
+      let actor = Actor(ForPerson(person), [reader_ref()])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -1602,7 +1614,7 @@ fn mode_tests() -> TestSuite {
         |> allow(directly(role("editor")), to: permission(Read))
         |> set_agent_default(AsksFirst(role("reviewer")))
       let person = Principal("lee", "lab", ["editor"])
-      let actor = Actor(ForPerson(person), ["reader"])
+      let actor = Actor(ForPerson(person), [reader_ref()])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -1626,7 +1638,7 @@ fn mode_tests() -> TestSuite {
         |> set_agent_default(Inherits)
         |> deny(role("editor"), to: permission(Read))
       let person = Principal("lee", "lab", ["editor"])
-      let actor = Actor(ForPerson(person), ["reader"])
+      let actor = Actor(ForPerson(person), [reader_ref()])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -1647,7 +1659,7 @@ fn mode_tests() -> TestSuite {
         |> allow(role("editor"), to: permission(Read))
         |> set_agent_default(Inherits)
       let person = Principal("lee", "lab", ["editor"])
-      let actor = Actor(AsItself("scanner", "lab", [person]), [])
+      let actor = Actor(AsItself(scanner_ref(), "lab", [person]), [])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -1668,7 +1680,7 @@ fn mode_tests() -> TestSuite {
         |> allow(role("editor"), to: permission(Read))
         |> set_agent_default(AsksFirst(role("reviewer")))
       let person = Principal("lee", "lab", ["editor"])
-      let actor = Actor(AsItself("scanner", "lab", [person]), [])
+      let actor = Actor(AsItself(scanner_ref(), "lab", [person]), [])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -1688,9 +1700,9 @@ fn mode_tests() -> TestSuite {
         rules()
         |> allow(role("editor"), to: permission(Read))
         |> set_agent_default(Inherits)
-        |> deny(through(anyone(), "helper"), to: permission(Read))
+        |> deny(through(anyone(), helper_ref()), to: permission(Read))
       let person = Principal("lee", "lab", ["editor"])
-      let actor = Actor(ForPerson(person), ["reader", "helper"])
+      let actor = Actor(ForPerson(person), [reader_ref(), helper_ref()])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -1714,7 +1726,7 @@ fn mode_tests() -> TestSuite {
         )
         |> set_agent_default(Inherits)
       let person = Principal("lee", "lab", ["editor"])
-      let actor = Actor(ForPerson(person), ["reader"])
+      let actor = Actor(ForPerson(person), [reader_ref()])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -1742,7 +1754,7 @@ fn mode_tests() -> TestSuite {
           ),
         )
       let person = Principal("lee", "lab", ["editor"])
-      let actor = Actor(ForPerson(person), ["guest"])
+      let actor = Actor(ForPerson(person), [guest_ref()])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -1763,7 +1775,8 @@ fn mode_tests() -> TestSuite {
         |> allow(role("editor"), to: permission(Read))
         |> set_agent_default(AsksFirst(role("reviewer")))
       let person = Principal("lee", "lab", ["editor"])
-      let actor = Actor(StandingInFor(person, GrantId("active")), ["reader"])
+      let actor =
+        Actor(StandingInFor(person, GrantId("active")), [reader_ref()])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -1785,7 +1798,7 @@ fn mode_tests() -> TestSuite {
         |> set_agent_default(Inherits)
         |> deny(anyone(), to: when(permission(Read), is_guest))
       let person = Principal("lee", "lab", ["editor"])
-      let actor = Actor(ForPerson(person), ["guest"])
+      let actor = Actor(ForPerson(person), [guest_ref()])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -1806,11 +1819,11 @@ fn mode_tests() -> TestSuite {
         |> allow(role("editor"), to: permission(Read))
         |> set_agent_default(Inherits)
         |> allow(
-          through(anyone(), "reader"),
+          through(anyone(), reader_ref()),
           to: when(permission(Read), is_guest),
         )
       let person = Principal("lee", "lab", ["editor"])
-      let actor = Actor(ForPerson(person), ["reader"])
+      let actor = Actor(ForPerson(person), [reader_ref()])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -1832,9 +1845,9 @@ fn mode_tests() -> TestSuite {
         rules()
         |> allow(role("editor"), to: permission(Read))
         |> set_agent_default(Inherits)
-        |> deny(through(anyone(), "reader"), to: permission(Read))
+        |> deny(through(anyone(), reader_ref()), to: permission(Read))
       let person = Principal("lee", "lab", ["editor"])
-      let actor = Actor(ForPerson(person), ["other"])
+      let actor = Actor(ForPerson(person), [other_ref()])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -1855,7 +1868,7 @@ fn mode_tests() -> TestSuite {
         |> allow(role("editor"), to: permission(Read))
         |> set_agent_default(Inherits)
       let person = Principal("lee", "lab", ["editor"])
-      let actor = Actor(ForPerson(person), ["reader"])
+      let actor = Actor(ForPerson(person), [reader_ref()])
       let action = Action(Read, "other", None)
 
       // Act
@@ -1876,7 +1889,7 @@ fn mode_tests() -> TestSuite {
         |> allow(owner(), to: permission(Read))
         |> set_agent_default(Inherits)
       let person = Principal("lee", "lab", ["editor"])
-      let actor = Actor(ForPerson(person), ["reader"])
+      let actor = Actor(ForPerson(person), [reader_ref()])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -1897,7 +1910,7 @@ fn mode_tests() -> TestSuite {
         |> allow(owner(), to: permission(Read))
         |> set_agent_default(Inherits)
       let person = Principal("lee", "lab", ["editor"])
-      let actor = Actor(ForPerson(person), ["reader"])
+      let actor = Actor(ForPerson(person), [reader_ref()])
       let action = Action(Read, "lab", Some("another"))
 
       // Act
@@ -1940,13 +1953,14 @@ fn mode_tests() -> TestSuite {
 
 fn has_delegation(actor: Actor, _action: Action(Operation)) -> Bool {
   case actor {
-    Actor(StandingInFor(_, GrantId("active")), ["reader", "helper"]) -> True
+    Actor(StandingInFor(_, GrantId("active")), path) ->
+      path == [reader_ref(), helper_ref()]
     _ -> False
   }
 }
 
 fn is_guest(actor: Actor, _action: Action(Operation)) -> Bool {
-  actor.through == ["guest"]
+  actor.through == [guest_ref()]
 }
 
 fn is_member(_actor: Actor, action: Action(Operation)) -> Bool {
@@ -2148,7 +2162,7 @@ fn access_tests() -> TestSuite {
       // Arrange
       let policy = rules() |> allow(role("editor"), to: permission(Read))
       let person = Principal("lee", "lab", ["support", "editor"])
-      let actor = Actor(ForPerson(person), ["reader"])
+      let actor = Actor(ForPerson(person), [reader_ref()])
 
       // Act
       let actual = authorize_access(policy, actor, Read)
@@ -2168,9 +2182,9 @@ fn access_tests() -> TestSuite {
       let policy =
         rules()
         |> allow(owner(), to: permission(Read))
-        |> allow(through(anyone(), "reader"), to: permission(Read))
+        |> allow(through(anyone(), reader_ref()), to: permission(Read))
       let person = Principal("lee", "lab", ["support", "editor"])
-      let actor = Actor(ForPerson(person), ["reader"])
+      let actor = Actor(ForPerson(person), [reader_ref()])
 
       // Act
       let actual = authorize_access(policy, actor, Read)
@@ -2188,9 +2202,9 @@ fn access_tests() -> TestSuite {
       let policy =
         rules()
         |> allow(role("editor"), to: permission(Read))
-        |> allow(through(owner(), "reader"), to: permission(Read))
+        |> allow(through(owner(), reader_ref()), to: permission(Read))
       let person = Principal("lee", "lab", ["support", "editor"])
-      let actor = Actor(ForPerson(person), ["reader"])
+      let actor = Actor(ForPerson(person), [reader_ref()])
 
       // Act
       let actual = authorize_access(policy, actor, Read)
@@ -2208,9 +2222,9 @@ fn access_tests() -> TestSuite {
       let policy =
         rules()
         |> allow(role("editor"), to: permission(Read))
-        |> allow(through(anyone(), "helper"), to: permission(Read))
+        |> allow(through(anyone(), helper_ref()), to: permission(Read))
       let person = Principal("lee", "lab", ["support", "editor"])
-      let actor = Actor(ForPerson(person), ["reader", "helper"])
+      let actor = Actor(ForPerson(person), [reader_ref(), helper_ref()])
 
       // Act
       let actual = authorize_access(policy, actor, Read)
@@ -2232,7 +2246,7 @@ fn access_tests() -> TestSuite {
         |> allow(owner(), to: permission(Read))
         |> set_agent_default(Inherits)
       let person = Principal("lee", "lab", ["support", "editor"])
-      let actor = Actor(StandingInFor(person, GrantId("grant")), ["reader"])
+      let actor = Actor(StandingInFor(person, GrantId("grant")), [reader_ref()])
 
       // Act
       let actual = authorize_access(policy, actor, Read)
@@ -2269,7 +2283,7 @@ fn access_tests() -> TestSuite {
         |> allow(anyone(), to: permission(Read))
         |> set_agent_default(AsksFirst(role("reviewer")))
       let person = Principal("lee", "lab", ["support", "editor"])
-      let actor = Actor(ForPerson(person), ["reader"])
+      let actor = Actor(ForPerson(person), [reader_ref()])
 
       // Act
       let actual = authorize_access(policy, actor, Read)
@@ -2286,9 +2300,9 @@ fn access_tests() -> TestSuite {
     }),
     it("exclude sponsor roles from agent row selection", fn() {
       // Arrange
-      let policy = rules() |> allow(itself("bot"), to: permission(Read))
+      let policy = rules() |> allow(itself(bot_ref()), to: permission(Read))
       let person = Principal("lee", "lab", ["support", "editor"])
-      let actor = Actor(AsItself("bot", "lab", [person]), [])
+      let actor = Actor(AsItself(bot_ref(), "lab", [person]), [])
 
       // Act
       let actual = authorize_access(policy, actor, Read)
@@ -2305,7 +2319,7 @@ fn access_tests() -> TestSuite {
       // Arrange
       let policy = rules() |> allow(role("editor"), to: permission(Read))
       let person = Principal("lee", "lab", ["support", "editor"])
-      let actor = Actor(AsItself("bot", "lab", [person]), [])
+      let actor = Actor(AsItself(bot_ref(), "lab", [person]), [])
 
       // Act
       let actual = authorize_access(policy, actor, Read)
@@ -2377,9 +2391,9 @@ fn saved_tests() -> TestSuite {
       let policy =
         rules()
         |> allow(role("editor"), to: permission(Read))
-        |> allow(through(role("editor"), "reader"), to: permission(Read))
+        |> allow(through(role("editor"), reader_ref()), to: permission(Read))
       let actor =
-        Actor(ForPerson(Principal("lee", "lab", ["editor"])), ["reader"])
+        Actor(ForPerson(Principal("lee", "lab", ["editor"])), [reader_ref()])
       let action = Action(Read, "lab", None)
 
       // Act
@@ -2397,7 +2411,7 @@ fn saved_tests() -> TestSuite {
       // Arrange
       let policy = rules() |> allow(role("editor"), to: permission(Read))
       let actor =
-        Actor(ForPerson(Principal("lee", "lab", ["editor"])), ["reader"])
+        Actor(ForPerson(Principal("lee", "lab", ["editor"])), [reader_ref()])
       let action = Action(Read, "lab", None)
 
       // Act
@@ -2420,7 +2434,7 @@ fn saved_tests() -> TestSuite {
         |> allow(role("editor"), to: permission(Read))
         |> set_agent_default(Inherits)
       let actor =
-        Actor(ForPerson(Principal("lee", "lab", ["editor"])), ["reader"])
+        Actor(ForPerson(Principal("lee", "lab", ["editor"])), [reader_ref()])
       let action = Action(Read, "lab", None)
 
       // Act
@@ -2441,7 +2455,7 @@ fn saved_tests() -> TestSuite {
         |> allow(role("editor"), to: permission(Read))
         |> set_agent_default(AsksFirst(role("reviewer")))
       let actor =
-        Actor(ForPerson(Principal("lee", "lab", ["editor"])), ["reader"])
+        Actor(ForPerson(Principal("lee", "lab", ["editor"])), [reader_ref()])
       let action = Action(Read, "lab", None)
 
       // Act
@@ -3013,7 +3027,7 @@ fn registry() -> Result(RuleNames(Operation), Error(RuleFault)) {
     #("any", anyone()),
     #("editor", role("editor")),
     #("reviewer", role("reviewer")),
-    #("reader", through(role("editor"), "reader")),
+    #("reader", through(role("editor"), reader_ref())),
     #("owner", owner()),
   ])
 }
@@ -3212,7 +3226,7 @@ fn audience_tests() -> TestSuite {
       let reader =
         Actor(
           StandingInFor(Principal("lee", "lab", ["support"]), GrantId("g")),
-          ["worker", "helper"],
+          [worker_ref(), helper_ref()],
         )
 
       // Act
@@ -3235,13 +3249,13 @@ fn audience_tests() -> TestSuite {
         rules()
         |> allow(anyone(), to: permission(Read))
         |> set_agent_default(Inherits)
-        |> deny(through(anyone(), "worker"), to: permission(Read))
+        |> deny(through(anyone(), worker_ref()), to: permission(Read))
       let accountable =
         Actor(ForPerson(Principal("lee", "lab", ["support"])), [])
       let reader =
         Actor(
           StandingInFor(Principal("lee", "lab", ["support"]), GrantId("g")),
-          ["worker", "helper"],
+          [worker_ref(), helper_ref()],
         )
 
       // Act
@@ -3311,12 +3325,12 @@ fn audience_tests() -> TestSuite {
       let policy =
         rules()
         |> allow(role("support"), to: permission(Read))
-        |> allow(itself("worker"), to: permission(Read))
+        |> allow(itself(worker_ref()), to: permission(Read))
       let accountable =
         Actor(ForPerson(Principal("lee", "lab", ["support"])), [])
       let bot =
         Actor(
-          AsItself("worker", "lab", [Principal("lee", "lab", ["support"])]),
+          AsItself(worker_ref(), "lab", [Principal("lee", "lab", ["support"])]),
           [],
         )
 
@@ -3924,7 +3938,7 @@ fn audit_tests() -> TestSuite {
       // Arrange
       let policy = rules() |> allow(role("editor"), to: permission(Read))
       let person = Principal("lee", "lab", ["editor"])
-      let actor = Actor(ForPerson(person), ["first", "last"])
+      let actor = Actor(ForPerson(person), [first_ref(), last_ref()])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -3937,7 +3951,7 @@ fn audit_tests() -> TestSuite {
         actor,
         action,
         Deny("Add an allow rule with through for this agent and operation."),
-        Unmatched(["first"]),
+        Unmatched([first_ref()]),
       ))
       |> or_fail_with(
         "Expected the operation to preserve the full path when an intermediary lacks a grant",
@@ -3948,9 +3962,9 @@ fn audit_tests() -> TestSuite {
       let policy =
         rules()
         |> allow(role("editor"), to: permission(Read))
-        |> allow(through(anyone(), "bot"), to: permission(Read))
+        |> allow(through(anyone(), bot_ref()), to: permission(Read))
       let person = Principal("lee", "lab", ["editor"])
-      let actor = Actor(ForPerson(person), ["bot"])
+      let actor = Actor(ForPerson(person), [bot_ref()])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -3963,7 +3977,7 @@ fn audit_tests() -> TestSuite {
         actor,
         action,
         Allow,
-        MatchedRule(0, through(anyone(), "bot"), ["bot"]),
+        MatchedRule(0, through(anyone(), bot_ref()), [bot_ref()]),
       ))
       |> or_fail_with(
         "Expected the operation to keep the named delegation rule distinct from the personal grant",
@@ -3976,7 +3990,7 @@ fn audit_tests() -> TestSuite {
         |> allow(owner(), to: permission(Read))
         |> set_agent_default(Inherits)
       let person = Principal("lee", "lab", ["editor"])
-      let actor = Actor(StandingInFor(person, GrantId("valid")), ["bot"])
+      let actor = Actor(StandingInFor(person, GrantId("valid")), [bot_ref()])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -3989,7 +4003,7 @@ fn audit_tests() -> TestSuite {
         actor,
         action,
         Allow,
-        MatchedRule(0, owner(), ["bot"]),
+        MatchedRule(0, owner(), [bot_ref()]),
       ))
       |> or_fail_with(
         "Expected the operation to retain the stand-in grant and inherited owner matcher",
@@ -4002,7 +4016,7 @@ fn audit_tests() -> TestSuite {
         |> allow(role("editor"), to: permission(Read))
         |> set_agent_default(AsksFirst(role("reviewer")))
       let person = Principal("lee", "lab", ["editor"])
-      let actor = Actor(ForPerson(person), ["bot"])
+      let actor = Actor(ForPerson(person), [bot_ref()])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -4015,7 +4029,7 @@ fn audit_tests() -> TestSuite {
         actor,
         action,
         Ask(AnsweredBy(role("reviewer"))),
-        DefaultReview(role("reviewer"), ["bot"]),
+        DefaultReview(role("reviewer"), [bot_ref()]),
       ))
       |> or_fail_with(
         "Expected the operation to distinguish fallback review from a matched rule",
@@ -4028,9 +4042,9 @@ fn audit_tests() -> TestSuite {
         let policy =
           rules()
           |> deny(anyone(), to: permission(Read))
-          |> allow(through(anyone(), "bot"), to: permission(Read))
+          |> allow(through(anyone(), bot_ref()), to: permission(Read))
         let person = Principal("lee", "lab", ["editor"])
-        let actor = Actor(ForPerson(person), ["bot"])
+        let actor = Actor(ForPerson(person), [bot_ref()])
         let action = Action(Read, "lab", Some("lee"))
 
         // Act
@@ -4058,7 +4072,7 @@ fn audit_tests() -> TestSuite {
         |> set_agent_default(Inherits)
         |> deny(anyone(), to: when(permission(Read), is_guest))
       let person = Principal("lee", "lab", ["editor"])
-      let actor = Actor(ForPerson(person), ["guest"])
+      let actor = Actor(ForPerson(person), [guest_ref()])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -4071,7 +4085,7 @@ fn audit_tests() -> TestSuite {
         actor,
         action,
         Deny("An explicit deny rule applies."),
-        MatchedRule(0, anyone(), ["guest"]),
+        MatchedRule(0, anyone(), [guest_ref()]),
       ))
       |> or_fail_with(
         "Expected the operation to preserve the source matcher of a path-sensitive personal refusal",
@@ -4079,9 +4093,9 @@ fn audit_tests() -> TestSuite {
     }),
     it("keep the sponsors of a self-authorized agent", fn() {
       // Arrange
-      let policy = rules() |> allow(itself("worker"), to: permission(Read))
+      let policy = rules() |> allow(itself(worker_ref()), to: permission(Read))
       let person = Principal("lee", "lab", ["editor"])
-      let actor = Actor(AsItself("worker", "lab", [person]), [])
+      let actor = Actor(AsItself(worker_ref(), "lab", [person]), [])
       let action = Action(Read, "lab", Some("lee"))
 
       // Act
@@ -4094,11 +4108,298 @@ fn audit_tests() -> TestSuite {
         actor,
         action,
         Allow,
-        MatchedRule(0, itself("worker"), []),
+        MatchedRule(0, itself(worker_ref()), []),
       ))
       |> or_fail_with(
         "Expected the operation to keep the sponsors of a self-authorized agent",
       )
     }),
   ])
+}
+
+fn reader_ref() -> AgentRef {
+  let assert Ok(value) = from_bit_array(<<1:size(128)>>)
+  create_agent_ref(value)
+}
+
+fn writer_ref() -> AgentRef {
+  let assert Ok(value) = from_bit_array(<<2:size(128)>>)
+  create_agent_ref(value)
+}
+
+fn helper_ref() -> AgentRef {
+  let assert Ok(value) = from_bit_array(<<3:size(128)>>)
+  create_agent_ref(value)
+}
+
+fn other_ref() -> AgentRef {
+  let assert Ok(value) = from_bit_array(<<4:size(128)>>)
+  create_agent_ref(value)
+}
+
+fn scanner_ref() -> AgentRef {
+  let assert Ok(value) = from_bit_array(<<5:size(128)>>)
+  create_agent_ref(value)
+}
+
+fn guest_ref() -> AgentRef {
+  let assert Ok(value) = from_bit_array(<<6:size(128)>>)
+  create_agent_ref(value)
+}
+
+fn bot_ref() -> AgentRef {
+  let assert Ok(value) = from_bit_array(<<7:size(128)>>)
+  create_agent_ref(value)
+}
+
+fn first_ref() -> AgentRef {
+  let assert Ok(value) = from_bit_array(<<8:size(128)>>)
+  create_agent_ref(value)
+}
+
+fn last_ref() -> AgentRef {
+  let assert Ok(value) = from_bit_array(<<9:size(128)>>)
+  create_agent_ref(value)
+}
+
+fn worker_ref() -> AgentRef {
+  let assert Ok(value) = from_bit_array(<<10:size(128)>>)
+  create_agent_ref(value)
+}
+
+fn identity_tests() -> TestSuite {
+  describe("Stable agent references", [
+    it(
+      "reuse the persisted UUID for both the matcher and the public accessor",
+      fn() {
+        // Act
+        let actual = identity(namespace_url)
+
+        // Assert
+        actual
+        |> should
+        |> be_equal(#(
+          through(anyone(), create_agent_ref(namespace_url)),
+          namespace_url,
+        ))
+        |> or_fail_with(
+          "Expected the operation to reuse the persisted UUID for both the matcher and the public accessor",
+        )
+      },
+    ),
+    it("keep a distinct agent reference on a restored actor", fn() {
+      // Arrange
+      let agent = create_agent_ref(namespace_oid)
+
+      // Act
+      let actual = get_agent_id(agent)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(namespace_oid)
+      |> or_fail_with(
+        "Expected the operation to keep a distinct agent reference on a restored actor",
+      )
+    }),
+    it("restore the same registered agent binding", fn() {
+      // Arrange
+      let original = through(anyone(), reader_ref())
+      let current = through(anyone(), reader_ref())
+
+      // Act
+      let actual = restore_matcher(original, current) |> map(get_agent_default)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Ok(NeedsRule))
+      |> or_fail_with(
+        "Expected the operation to restore the same registered agent binding",
+      )
+    }),
+    it("refuse a different agent under the same matcher name", fn() {
+      // Arrange
+      let original = through(anyone(), reader_ref())
+      let current = through(anyone(), writer_ref())
+
+      // Act
+      let actual = restore_matcher(original, current) |> map(get_agent_default)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(
+        Error(Invalid("Invalid saved authorization rules", AgentBindingChanged)),
+      )
+      |> or_fail_with(
+        "Expected the operation to refuse a different agent under the same matcher name",
+      )
+    }),
+    it("refuse a changed self-authority binding", fn() {
+      // Arrange
+      let original = itself(reader_ref())
+      let current = itself(writer_ref())
+
+      // Act
+      let actual = restore_matcher(original, current) |> map(get_agent_default)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(
+        Error(Invalid("Invalid saved authorization rules", AgentBindingChanged)),
+      )
+      |> or_fail_with(
+        "Expected the operation to refuse a changed self-authority binding",
+      )
+    }),
+    it("preserve agent identities inside wrapped matchers", fn() {
+      // Arrange
+      let original = directly(itself(reader_ref()))
+      let current = directly(itself(writer_ref()))
+
+      // Act
+      let actual = restore_matcher(original, current) |> map(get_agent_default)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(
+        Error(Invalid("Invalid saved authorization rules", AgentBindingChanged)),
+      )
+      |> or_fail_with(
+        "Expected the operation to preserve agent identities inside wrapped matchers",
+      )
+    }),
+    it("reject a plain saved name redefined as an agent", fn() {
+      // Arrange
+      let original = owner()
+      let current = through(anyone(), reader_ref())
+
+      // Act
+      let actual = restore_matcher(original, current) |> map(get_agent_default)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(
+        Error(Invalid("Invalid saved authorization rules", AgentBindingChanged)),
+      )
+      |> or_fail_with(
+        "Expected the operation to reject a plain saved name redefined as an agent",
+      )
+    }),
+    it("reject an agent matcher replaced with a plain role", fn() {
+      // Arrange
+      let original = through(anyone(), reader_ref())
+      let current = role("reader")
+
+      // Act
+      let actual = restore_matcher(original, current) |> map(get_agent_default)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(
+        Error(Invalid("Invalid saved authorization rules", AgentBindingChanged)),
+      )
+      |> or_fail_with(
+        "Expected the operation to reject an agent matcher replaced with a plain role",
+      )
+    }),
+    it("reject reassignment of a named reviewer", fn() {
+      // Arrange
+      let who = through(anyone(), reader_ref())
+      let replaced = through(anyone(), writer_ref())
+      let policy =
+        rules()
+        |> allow(
+          anyone(),
+          to: add_approval(permission(Read), ask(answered_by: who)),
+        )
+
+      // Act
+      let actual = reload_matcher(policy, who, replaced)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(
+        Error(Invalid("Invalid saved authorization rules", AgentBindingChanged)),
+      )
+      |> or_fail_with(
+        "Expected the operation to reject reassignment of a named reviewer",
+      )
+    }),
+    it("reject reassignment of the delegation mode", fn() {
+      // Arrange
+      let who = through(anyone(), reader_ref())
+      let replaced = through(anyone(), writer_ref())
+      let policy = rules() |> set_agent_default(AsksFirst(who))
+
+      // Act
+      let actual = reload_matcher(policy, who, replaced)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(
+        Error(Invalid("Invalid saved authorization rules", AgentBindingChanged)),
+      )
+      |> or_fail_with(
+        "Expected the operation to reject reassignment of the delegation mode",
+      )
+    }),
+    it("retain malformed UUID evidence", fn() {
+      // Arrange
+      let input =
+        "{\"mode\":{\"type\":\"needs_rule\"},\"entries\":[{\"matcher\":{\"name\":\"reader\",\"agents\":[\"bad\"]},\"operation\":\"read\",\"effect\":\"deny\",\"conditions\":[],\"approval\":null}]}"
+
+      // Act
+      let actual = load(input)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(
+        Error(Invalid(
+          "Invalid saved authorization rules",
+          InvalidAgentId(WrongLength(3)),
+        )),
+      )
+      |> or_fail_with(
+        "Expected the operation to retain malformed UUID evidence",
+      )
+    }),
+  ])
+}
+
+fn restore_matcher(
+  original: Matcher,
+  current: Matcher,
+) -> Result(Rules(Operation), Error(RuleFault)) {
+  let policy = rules() |> deny(original, to: permission(Read))
+  reload_matcher(policy, original, current)
+}
+
+fn reload_matcher(
+  policy: Rules(Operation),
+  original: Matcher,
+  current: Matcher,
+) -> Result(Rules(Operation), Error(RuleFault)) {
+  use writer <- try(
+    create_rule_names(operations: [#("read", Read)], matchers: [
+      #("member", anyone()),
+      #("bound", original),
+    ]),
+  )
+  use stored <- try(serialize_rules(policy, using: writer))
+  use reader <- try(
+    create_rule_names(operations: [#("read", Read)], matchers: [
+      #("member", anyone()),
+      #("bound", current),
+    ]),
+  )
+  deserialize_rules(stored, using: reader)
 }
