@@ -4,6 +4,8 @@
 
 ### Added
 
+- Explain how a standalone consumer combines saved rules, delegation, shared readers and review. List all runtime dependencies.
+
 - Verify independent public rule imports with a downstream package and check its dependency graph.
 
 - Document and test explicit delegation through one opaque agent reference with the caller’s own permissions intact.

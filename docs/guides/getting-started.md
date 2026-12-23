@@ -1,12 +1,23 @@
 # Getting started with Dream Access
 
-[Usage](#usage) · [Examples](#examples)
+[Usage](#usage) · [Standalone package](#standalone-package) · [Examples](#examples) · [Delegate to one registered agent](#delegate-to-one-registered-agent)
 
 ## Usage
 
 Choose the rule set for the authenticated organization. Resolve the resource owner and current roles on the server. A delegated request needs permission for the person and each agent in its path. A stand-in needs a current grant verified by the caller. Check membership and sponsor status again before applying a write. A self-authorized agent has only its own rules. Its sponsors do not supply their permissions.
 
 Use comparable operation values. Keep callbacks free of side effects. A Deny verdict includes a safe reason. Treat every refusal as final for the current request.
+
+## Standalone package
+
+The [downstream project](https://github.com/TrustBound/dream_access/blob/8dcc2846f5f6806989566f6cc30144d856d21a85/scripts/consumer/gleam.toml) builds against the current checkout. It defines its own [operation type](https://github.com/TrustBound/dream_access/blob/8dcc2846f5f6806989566f6cc30144d856d21a85/scripts/consumer/src/operation.gleam). The [consumer test](https://github.com/TrustBound/dream_access/blob/8dcc2846f5f6806989566f6cc30144d856d21a85/scripts/consumer/test/access_consumer_test.gleam) imports only public modules.
+
+1. Bind the names for reading, editing, two roles and a delegated path to trusted values. Register the version of the application's review policy.
+2. Save the rules and load them against the same registrations. An edit returns the exact review reference. The application handles the review and checks authority again before a write.
+3. For a shared read, keep each reader's identity and roles in a separate predicate. A missing reader prevents the read. Your store enforces every predicate in the same query.
+4. A member may act through the registered agent. Replacing the agent with a different reference produces a refusal. The comparison helper can test that verdict without exposing its message.
+
+From the repository root, run `python3 scripts/check-consumer.py` to build and execute this example. The check reports [all resolved packages](https://github.com/TrustBound/dream_access/blob/8dcc2846f5f6806989566f6cc30144d856d21a85/scripts/consumer/manifest.toml) so you can verify the boundary independently of the library's development tools.
 
 ## Examples
 

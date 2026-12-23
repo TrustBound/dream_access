@@ -6,7 +6,7 @@ Dream Access evaluates typed permissions for people and agents. The caller suppl
 
 ## Features
 
-- Document and test explicit delegation through one opaque agent reference with the caller’s own permissions intact.
+- Permit delegation through one registered agent while checking the caller’s own permissions.
 - Use opaque UUID-backed AgentRef values for agent matchers, actor paths and audit evidence. Reject changed or missing agent bindings in saved rules.
 - Capture the deciding rule and acting path with the verdict and compare policy results without exposing private values.
 - Persist exact review-policy references alongside reviewer matchers and reject unregistered versions on save and load.
@@ -55,11 +55,11 @@ The first release is in development. Check out the release branch and run `make 
 
 ## Guides
 
-[Getting started](docs/guides/getting-started.md) explains the example and its assumptions.
+[Getting started](docs/guides/getting-started.md) covers rules, delegation, review and shared readers. The [standalone consumer](https://github.com/TrustBound/dream_access/blob/8dcc2846f5f6806989566f6cc30144d856d21a85/scripts/consumer/test/access_consumer_test.gleam) shows how a separate Gleam package can combine those features.
 
 ## Requirements
 
-CI uses Gleam 1.19.2 and Erlang/OTP 28 with native coverage. The library uses only the Gleam standard library at runtime.
+CI uses Gleam 1.19.2 and Erlang/OTP 28 with native coverage. The runtime dependencies are `dream_errors`, `dream_uuid`, `gleam_json` and `gleam_stdlib`. You can use Dream Access independently of Dream Agent and the Dream web framework.
 
 ## About Dream
 
