@@ -6,6 +6,7 @@ Dream Access evaluates typed permissions for people and agents. The caller suppl
 
 ## Features
 
+- Carry reviewer matchers and versioned application policies in an Ask verdict without running a queue.
 - Scope roles and ownership by organization.
 - Check a person and each delegation in order.
 - Deny unmatched operations and respect explicit denials in any order.

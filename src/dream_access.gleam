@@ -3,7 +3,7 @@
 //// A verdict authorizes no later write without a fresh check.
 
 import gleam/list.{all, append, contains, fold, last}
-import gleam/option.{type Option, Some}
+import gleam/option.{type Option, None, Some}
 
 /// The authenticated person and their current organization membership.
 pub type Principal {
@@ -50,11 +50,28 @@ pub opaque type Matcher {
   Itself(String)
 }
 
+/// A stable identifier and version of a policy implemented by the harness.
+pub type ReviewPolicyRef {
+  /// Both fields must match a registration before the harness can apply it.
+  ReviewPolicyRef(id: String, version: String)
+}
+
+/// Review requirements are data. The application chooses how to collect answers.
+pub type Approval {
+  /// Recheck the answering actor against the given matcher.
+  AnsweredBy(matcher: Matcher)
+  /// Resolve this exact application policy.
+  ByPolicy(policy: ReviewPolicyRef)
+  /// Preserve both outstanding bindings. The harness defines their composition.
+  Outstanding(first: Approval, second: Approval)
+}
+
 /// A typed operation with optional conditions evaluated on the current facts.
 pub opaque type Permission(operation) {
   Permission(
     operation: operation,
     conditions: List(fn(Actor, Action(operation)) -> Bool),
+    approval: Option(Approval),
   )
 }
 
@@ -63,10 +80,12 @@ pub opaque type Rules(operation) {
   Rules(entries: List(Entry(operation)))
 }
 
-/// Permission or a safe explanation for the caller.
+/// Permission, pending review or a safe explanation for the caller.
 pub type Verdict {
   /// The request matches and no refusal applies.
   Allow
+  /// The caller must resolve review before performing the action.
+  Ask(approval: Approval)
   /// A refusal never includes an identifier, role or resource value.
   Deny(reason: String)
 }
@@ -80,14 +99,8 @@ type Effect {
   Refuse
 }
 
-type Finding {
-  Unmatched
-  Permitted
-  Refused
-}
-
 type Check(operation) {
-  Check(actor: Actor, action: Action(operation), result: Finding)
+  Check(actor: Actor, action: Action(operation), result: Option(Verdict))
 }
 
 /// Begin with an empty list. Missing permission always refuses the action.
@@ -356,7 +369,7 @@ pub fn itself(agent: String) -> Matcher {
 /// }
 /// ```
 pub fn permission(operation: operation) -> Permission(operation) {
-  Permission(operation, [])
+  Permission(operation, [], None)
 }
 
 /// Add a required predicate. A later condition preserves every earlier condition.
@@ -387,6 +400,76 @@ pub fn when(
   condition: fn(Actor, Action(operation)) -> Bool,
 ) -> Permission(operation) {
   Permission(..permission, conditions: [condition, ..permission.conditions])
+}
+
+/// Describe a reviewer using a reusable matcher.
+///
+/// ### Request a reviewer without starting a queue <a href="https://github.com/TrustBound/dream_access/blob/1.0.0/test/snippets/review.gleam"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a>
+///
+/// ```gleam
+/// import dream_access.{
+///   type Verdict, Action, Actor, ForPerson, Principal, add_approval, allow, anyone,
+///   ask, authorize_action, permission, role, rules,
+/// }
+/// import gleam/option.{None}
+///
+/// pub fn review() -> Verdict {
+///   let approval = ask(answered_by: role("reviewer"))
+///   let policy =
+///     rules() |> allow(anyone(), to: add_approval(permission("edit"), approval))
+///   let actor = Actor(ForPerson(Principal("sam", "studio", [])), [])
+///   authorize_action(policy, actor, Action("edit", "studio", None))
+///   // -> Ask(approval)
+/// }
+/// ```
+pub fn ask(answered_by reviewer: Matcher) -> Approval {
+  AnsweredBy(reviewer)
+}
+
+/// Reference application code by stable identity and version.
+///
+/// ### Bind a specific application policy version <a href="https://github.com/TrustBound/dream_access/blob/1.0.0/test/snippets/policy.gleam"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a>
+///
+/// ```gleam
+/// import dream_access.{type Approval, ReviewPolicyRef, create_review_requirement}
+///
+/// pub fn policy() -> Approval {
+///   create_review_requirement(policy: ReviewPolicyRef("editorial", "v2"))
+///   // -> ByPolicy(ReviewPolicyRef("editorial", "v2"))
+/// }
+/// ```
+pub fn create_review_requirement(
+  policy reference: ReviewPolicyRef,
+) -> Approval {
+  ByPolicy(reference)
+}
+
+/// Attach a review to a permission while preserving earlier requirements.
+///
+/// ### Request a reviewer without starting a queue <a href="https://github.com/TrustBound/dream_access/blob/1.0.0/test/snippets/review.gleam"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a>
+///
+/// ```gleam
+/// import dream_access.{
+///   type Verdict, Action, Actor, ForPerson, Principal, add_approval, allow, anyone,
+///   ask, authorize_action, permission, role, rules,
+/// }
+/// import gleam/option.{None}
+///
+/// pub fn review() -> Verdict {
+///   let approval = ask(answered_by: role("reviewer"))
+///   let policy =
+///     rules() |> allow(anyone(), to: add_approval(permission("edit"), approval))
+///   let actor = Actor(ForPerson(Principal("sam", "studio", [])), [])
+///   authorize_action(policy, actor, Action("edit", "studio", None))
+///   // -> Ask(approval)
+/// }
+/// ```
+pub fn add_approval(
+  permission: Permission(operation),
+  approval: Approval,
+) -> Permission(operation) {
+  let required = add_requirement(permission.approval, approval)
+  Permission(..permission, approval: Some(required))
 }
 
 /// Permit a matching operation subject to all denials.
@@ -565,11 +648,12 @@ fn authorize_links(
 ) -> Verdict {
   case decision, remaining {
     Deny(_), _ -> decision
-    Allow, [] -> Allow
-    Allow, [name, ..rest] ->
+    _, [] -> decision
+    _, [name, ..rest] ->
       authorize_link(
         Actor(previous.authority, append(previous.through, [name])),
         rest,
+        decision,
         rules,
         action,
       )
@@ -579,11 +663,18 @@ fn authorize_links(
 fn authorize_link(
   current: Actor,
   rest: List(String),
+  previous: Verdict,
   rules: Rules(operation),
   action: Action(operation),
 ) -> Verdict {
   let decision = authorize_one(rules, current, action)
-  authorize_links(rest, current, decision, rules, action)
+  authorize_links(
+    rest,
+    current,
+    apply_verdict(previous, decision),
+    rules,
+    action,
+  )
 }
 
 fn authorize_one(
@@ -591,16 +682,15 @@ fn authorize_one(
   actor: Actor,
   action: Action(operation),
 ) -> Verdict {
-  let check = fold(rules.entries, Check(actor, action, Unmatched), apply_entry)
-  finding_to_verdict(check.result, actor.through)
+  let check = fold(rules.entries, Check(actor, action, None), apply_entry)
+  get_verdict(check.result, actor.through)
 }
 
-fn finding_to_verdict(result: Finding, path: List(String)) -> Verdict {
+fn get_verdict(result: Option(Verdict), path: List(String)) -> Verdict {
   case result, path {
-    Refused, _ -> Deny("An explicit deny rule applies.")
-    Permitted, _ -> Allow
-    Unmatched, [] -> Deny("Add an allow rule for this authority and operation.")
-    Unmatched, _ ->
+    Some(verdict), _ -> verdict
+    None, [] -> Deny("Add an allow rule for this authority and operation.")
+    None, _ ->
       Deny("Add an allow rule with through for this agent and operation.")
   }
 }
@@ -611,15 +701,44 @@ fn apply_entry(
 ) -> Check(operation) {
   case match_entry(check, entry) {
     False -> check
-    True -> Check(..check, result: apply_effect(check.result, entry.effect))
+    True ->
+      Check(..check, result: Some(apply_entry_verdict(check.result, entry)))
   }
 }
 
-fn apply_effect(previous: Finding, effect: Effect) -> Finding {
-  case previous, effect {
-    Refused, _ -> Refused
-    _, Refuse -> Refused
-    _, Permit -> Permitted
+fn add_requirement(previous: Option(Approval), next: Approval) -> Approval {
+  case previous {
+    None -> next
+    Some(first) -> Outstanding(first, next)
+  }
+}
+
+fn apply_entry_verdict(
+  previous: Option(Verdict),
+  entry: Entry(operation),
+) -> Verdict {
+  let current = effect_to_verdict(entry.effect, entry.permission.approval)
+  case previous {
+    None -> current
+    Some(verdict) -> apply_verdict(current, verdict)
+  }
+}
+
+fn effect_to_verdict(effect: Effect, approval: Option(Approval)) -> Verdict {
+  case effect, approval {
+    Refuse, _ -> Deny("An explicit deny rule applies.")
+    Permit, Some(binding) -> Ask(binding)
+    Permit, None -> Allow
+  }
+}
+
+fn apply_verdict(first: Verdict, second: Verdict) -> Verdict {
+  case first, second {
+    Deny(_), _ -> first
+    _, Deny(_) -> second
+    Ask(left), Ask(right) -> Ask(Outstanding(left, right))
+    Ask(_), Allow -> first
+    Allow, _ -> second
   }
 }
 

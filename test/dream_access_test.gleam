@@ -1,10 +1,11 @@
 //// Exercise authorization only through the public interface.
 
 import dream_access.{
-  type Action, type Actor, Action, Actor, Allow, AsItself, Deny, ForPerson,
-  GrantId, Principal, StandingInFor, allow, anyone, authorize_action,
-  create_any_agent_matcher, deny, directly, itself, owner, permission, role,
-  rules, through, when,
+  type Action, type Actor, Action, Actor, Allow, AnsweredBy, AsItself, Ask,
+  ByPolicy, Deny, ForPerson, GrantId, Outstanding, Principal, ReviewPolicyRef,
+  StandingInFor, add_approval, allow, anyone, ask, authorize_action,
+  create_any_agent_matcher, create_review_requirement, deny, directly, itself,
+  owner, permission, role, rules, through, when,
 }
 import dream_test/coverage.{json_path, minimum_percent, show_missing}
 import dream_test/matchers.{be_equal, or_fail_with, should}
@@ -16,6 +17,8 @@ import gleam/option.{None, Some}
 import snippets/basic.{basic}
 import snippets/condition.{condition}
 import snippets/paths.{paths}
+import snippets/policy.{policy}
+import snippets/review.{review}
 import snippets/self.{self}
 
 type Operation {
@@ -768,6 +771,349 @@ pub fn tests() -> TestSuite {
       |> be_equal(Allow)
       |> or_fail_with(
         "Expected the operation to evaluate the independent agent in the sponsor guide",
+      )
+    }),
+    it("request a reviewer on the matching operation", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(
+          anyone(),
+          to: add_approval(permission(Read), ask(answered_by: role("reviewer"))),
+        )
+      let person = Principal("lee", "lab", ["editor"])
+      let actor = Actor(ForPerson(person), [])
+      let action = Action(Read, "lab", Some("lee"))
+
+      // Act
+      let actual = authorize_action(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Ask(AnsweredBy(role("reviewer"))))
+      |> or_fail_with(
+        "Expected the operation to request a reviewer on the matching operation",
+      )
+    }),
+    it("keep a review even if a matching allow comes later", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(
+          anyone(),
+          to: add_approval(permission(Read), ask(answered_by: role("reviewer"))),
+        )
+        |> allow(role("editor"), to: permission(Read))
+      let person = Principal("lee", "lab", ["editor"])
+      let actor = Actor(ForPerson(person), [])
+      let action = Action(Read, "lab", Some("lee"))
+
+      // Act
+      let actual = authorize_action(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Ask(AnsweredBy(role("reviewer"))))
+      |> or_fail_with(
+        "Expected the operation to keep a review even if a matching allow comes later",
+      )
+    }),
+    it("keep a review added after an allow", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(anyone(), to: permission(Read))
+        |> allow(
+          anyone(),
+          to: add_approval(permission(Read), ask(answered_by: role("reviewer"))),
+        )
+      let person = Principal("lee", "lab", ["editor"])
+      let actor = Actor(ForPerson(person), [])
+      let action = Action(Read, "lab", Some("lee"))
+
+      // Act
+      let actual = authorize_action(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Ask(AnsweredBy(role("reviewer"))))
+      |> or_fail_with(
+        "Expected the operation to keep a review added after an allow",
+      )
+    }),
+    it("preserve a denial when a review comes later", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> deny(anyone(), to: permission(Read))
+        |> allow(
+          anyone(),
+          to: add_approval(permission(Read), ask(answered_by: role("reviewer"))),
+        )
+      let person = Principal("lee", "lab", ["editor"])
+      let actor = Actor(ForPerson(person), [])
+      let action = Action(Read, "lab", Some("lee"))
+
+      // Act
+      let actual = authorize_action(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Deny("An explicit deny rule applies."))
+      |> or_fail_with(
+        "Expected the operation to preserve a denial when a review comes later",
+      )
+    }),
+    it("honor a denial added after review", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(
+          anyone(),
+          to: add_approval(permission(Read), ask(answered_by: role("reviewer"))),
+        )
+        |> deny(anyone(), to: permission(Read))
+      let person = Principal("lee", "lab", ["editor"])
+      let actor = Actor(ForPerson(person), [])
+      let action = Action(Read, "lab", Some("lee"))
+
+      // Act
+      let actual = authorize_action(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Deny("An explicit deny rule applies."))
+      |> or_fail_with(
+        "Expected the operation to honor a denial added after review",
+      )
+    }),
+    it("keep both policy and reviewer bindings in one permission", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(
+          anyone(),
+          to: add_approval(
+            add_approval(permission(Read), ask(answered_by: role("reviewer"))),
+            create_review_requirement(policy: ReviewPolicyRef("audit", "v1")),
+          ),
+        )
+      let person = Principal("lee", "lab", ["editor"])
+      let actor = Actor(ForPerson(person), [])
+      let action = Action(Read, "lab", Some("lee"))
+
+      // Act
+      let actual = authorize_action(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(
+        Ask(Outstanding(
+          AnsweredBy(role("reviewer")),
+          ByPolicy(ReviewPolicyRef("audit", "v1")),
+        )),
+      )
+      |> or_fail_with(
+        "Expected the operation to keep both policy and reviewer bindings in one permission",
+      )
+    }),
+    it("retain overlapping review bindings for the harness", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(
+          anyone(),
+          to: add_approval(permission(Read), ask(answered_by: role("reviewer"))),
+        )
+        |> allow(
+          role("editor"),
+          to: add_approval(
+            permission(Read),
+            create_review_requirement(policy: ReviewPolicyRef("audit", "v1")),
+          ),
+        )
+      let person = Principal("lee", "lab", ["editor"])
+      let actor = Actor(ForPerson(person), [])
+      let action = Action(Read, "lab", Some("lee"))
+
+      // Act
+      let actual = authorize_action(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(
+        Ask(Outstanding(
+          AnsweredBy(role("reviewer")),
+          ByPolicy(ReviewPolicyRef("audit", "v1")),
+        )),
+      )
+      |> or_fail_with(
+        "Expected the operation to retain overlapping review bindings for the harness",
+      )
+    }),
+    it("preserve personal review on a permitted delegation", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(
+          anyone(),
+          to: add_approval(permission(Read), ask(answered_by: role("reviewer"))),
+        )
+        |> allow(through(anyone(), "reader"), to: permission(Read))
+      let person = Principal("lee", "lab", ["editor"])
+      let actor = Actor(ForPerson(person), ["reader"])
+      let action = Action(Read, "lab", Some("lee"))
+
+      // Act
+      let actual = authorize_action(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Ask(AnsweredBy(role("reviewer"))))
+      |> or_fail_with(
+        "Expected the operation to preserve personal review on a permitted delegation",
+      )
+    }),
+    it("preserve a delegation review alongside a personal review", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(
+          anyone(),
+          to: add_approval(permission(Read), ask(answered_by: role("reviewer"))),
+        )
+        |> allow(
+          through(anyone(), "reader"),
+          to: add_approval(
+            permission(Read),
+            create_review_requirement(policy: ReviewPolicyRef("audit", "v1")),
+          ),
+        )
+      let person = Principal("lee", "lab", ["editor"])
+      let actor = Actor(ForPerson(person), ["reader"])
+      let action = Action(Read, "lab", Some("lee"))
+
+      // Act
+      let actual = authorize_action(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(
+        Ask(Outstanding(
+          AnsweredBy(role("reviewer")),
+          ByPolicy(ReviewPolicyRef("audit", "v1")),
+        )),
+      )
+      |> or_fail_with(
+        "Expected the operation to preserve a delegation review alongside a personal review",
+      )
+    }),
+    it("let a denied delegation override personal review", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(
+          anyone(),
+          to: add_approval(permission(Read), ask(answered_by: role("reviewer"))),
+        )
+        |> deny(through(anyone(), "reader"), to: permission(Read))
+      let person = Principal("lee", "lab", ["editor"])
+      let actor = Actor(ForPerson(person), ["reader"])
+      let action = Action(Read, "lab", Some("lee"))
+
+      // Act
+      let actual = authorize_action(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Deny("An explicit deny rule applies."))
+      |> or_fail_with(
+        "Expected the operation to let a denied delegation override personal review",
+      )
+    }),
+    it("reject a missing delegation despite a pending personal review", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(
+          anyone(),
+          to: add_approval(permission(Read), ask(answered_by: role("reviewer"))),
+        )
+      let person = Principal("lee", "lab", ["editor"])
+      let actor = Actor(ForPerson(person), ["reader"])
+      let action = Action(Read, "lab", Some("lee"))
+
+      // Act
+      let actual = authorize_action(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Deny(
+        "Add an allow rule with through for this agent and operation.",
+      ))
+      |> or_fail_with(
+        "Expected the operation to reject a missing delegation despite a pending personal review",
+      )
+    }),
+    it("return the exact version of the registered policy", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(
+          anyone(),
+          to: add_approval(
+            permission(Read),
+            create_review_requirement(policy: ReviewPolicyRef("audit", "v1")),
+          ),
+        )
+      let person = Principal("lee", "lab", ["editor"])
+      let actor = Actor(ForPerson(person), [])
+      let action = Action(Read, "lab", Some("lee"))
+
+      // Act
+      let actual = authorize_action(policy, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Ask(ByPolicy(ReviewPolicyRef("audit", "v1"))))
+      |> or_fail_with(
+        "Expected the operation to return the exact version of the registered policy",
+      )
+    }),
+    it("carry the role matcher in the guide example", fn() {
+      // Act
+      let actual = review()
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Ask(AnsweredBy(role("reviewer"))))
+      |> or_fail_with(
+        "Expected the operation to carry the role matcher in the guide example",
+      )
+    }),
+    it("use the version supplied by the policy example", fn() {
+      // Act
+      let actual = policy()
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(ByPolicy(ReviewPolicyRef("editorial", "v2")))
+      |> or_fail_with(
+        "Expected the operation to use the version supplied by the policy example",
       )
     }),
   ])
