@@ -2,8 +2,22 @@
 //// Supply current identities, grants and ownership from a trusted source.
 //// A verdict authorizes no later write without a fresh check.
 
-import gleam/list.{all, any, append, contains, fold, last}
+import dream_errors.{type Error, Invalid}
+import gleam/dict.{type Dict, get, has_key, insert, keys, new}
+import gleam/dynamic.{type Dynamic}
+import gleam/dynamic/decode.{
+  type Decoder, at, dict, dynamic, list, optional, run, string as text,
+}
+import gleam/json.{
+  type DecodeError, type Json, UnableToDecode, null, object, parse,
+  preprocessed_array, string, to_string,
+}
+import gleam/list.{
+  all, any, append, contains, fold, last, sort, try_fold, try_map,
+}
 import gleam/option.{type Option, None, Some}
+import gleam/result.{map, map_error, try}
+import gleam/string.{compare}
 
 /// The authenticated person and their current organization membership.
 pub type Principal {
@@ -134,6 +148,51 @@ pub type AudienceAccess {
   NoAudience(reason: String)
   /// Require a match for the accountable actor and every other reader.
   SharedAccess(accountable: ReaderAccess, readers: List(ReaderAccess))
+}
+
+/// Names supplied by the harness for one policy source. Each name must
+/// continue to identify the same operation or entire matcher across loads.
+pub opaque type RuleNames(operation) {
+  /// Hold both directions so a save and a load use the same bindings.
+  RuleNames(operations: Names(operation), matchers: Names(Matcher))
+}
+
+/// Which registration the harness needs to inspect.
+pub type ReferenceKind {
+  /// A typed action, including its resource identity.
+  OperationName
+  /// A subject, delegation path or reviewer.
+  MatcherName
+}
+
+/// A saved rule cannot be trusted. Report the failure and refuse the load.
+pub type RuleFault {
+  /// The JSON syntax or a required field type was invalid.
+  InvalidRuleJson(DecodeError)
+  /// A field was missing or an unexpected restriction was present.
+  InvalidRuleShape
+  /// The stored action effect was unrecognized.
+  UnknownEffect
+  /// The stored delegation mode was unrecognized.
+  UnknownMode
+  /// An unsupported approval cannot be replaced by an ordinary allow.
+  UnknownApproval
+  /// No registered value matches the stored name.
+  UnknownReference(kind: ReferenceKind, name: String)
+  /// The code contains an operation or matcher without a saved name.
+  UnregisteredValue(kind: ReferenceKind)
+  /// A name or value was registered twice.
+  AmbiguousReference(kind: ReferenceKind)
+  /// A function cannot travel in a saved rule.
+  CodeOnlyCondition
+}
+
+type Names(value) {
+  Names(
+    kind: ReferenceKind,
+    by_name: Dict(String, value),
+    by_value: Dict(value, String),
+  )
 }
 
 type Entry(operation) {
@@ -742,6 +801,136 @@ pub fn authorize_access(
   }
 }
 
+/// Register comparable operations and whole matchers under stable names.
+/// Include reviewer and delegation matchers. Keep the registry in trusted code.
+///
+/// ### Restore rules by registered name <a href="https://github.com/TrustBound/dream_access/blob/1.0.0/test/snippets/saved.gleam"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a>
+///
+/// ```gleam
+/// import dream_access.{
+///   type RuleFault, type Verdict, Action, Actor, ForPerson, Principal, allow,
+///   authorize_action, create_rule_names, deserialize_rules, permission, role,
+///   rules, serialize_rules,
+/// }
+/// import dream_errors.{type Error}
+/// import gleam/option.{None}
+/// import gleam/result.{try}
+///
+/// pub fn saved() -> Result(Verdict, Error(RuleFault)) {
+///   let editor = role("editor")
+///   use names <- try(
+///     create_rule_names(operations: [#("read", "read")], matchers: [
+///       #("editor", editor),
+///     ]),
+///   )
+///   let policy = rules() |> allow(editor, to: permission("read"))
+///   use encoded <- try(serialize_rules(policy, using: names))
+///   use restored <- try(deserialize_rules(encoded, using: names))
+///   let actor = Actor(ForPerson(Principal("lee", "lab", ["editor"])), [])
+///   Ok(authorize_action(restored, actor, Action("read", "lab", None)))
+/// }
+/// ```
+pub fn create_rule_names(
+  operations operations: List(#(String, operation)),
+  matchers matchers: List(#(String, Matcher)),
+) -> Result(RuleNames(operation), Error(RuleFault)) {
+  use actions <- try(
+    build_names(operations, OperationName) |> map_error(rule_fault_to_error),
+  )
+  use subjects <- try(
+    build_names(matchers, MatcherName) |> map_error(rule_fault_to_error),
+  )
+  Ok(RuleNames(actions, subjects))
+}
+
+/// Encode a rule set and its delegation mode by registered name. A callback
+/// must stay in code. Never omit a failed rule from the saved policy.
+///
+/// ### Restore rules by registered name <a href="https://github.com/TrustBound/dream_access/blob/1.0.0/test/snippets/saved.gleam"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a>
+///
+/// ```gleam
+/// import dream_access.{
+///   type RuleFault, type Verdict, Action, Actor, ForPerson, Principal, allow,
+///   authorize_action, create_rule_names, deserialize_rules, permission, role,
+///   rules, serialize_rules,
+/// }
+/// import dream_errors.{type Error}
+/// import gleam/option.{None}
+/// import gleam/result.{try}
+///
+/// pub fn saved() -> Result(Verdict, Error(RuleFault)) {
+///   let editor = role("editor")
+///   use names <- try(
+///     create_rule_names(operations: [#("read", "read")], matchers: [
+///       #("editor", editor),
+///     ]),
+///   )
+///   let policy = rules() |> allow(editor, to: permission("read"))
+///   use encoded <- try(serialize_rules(policy, using: names))
+///   use restored <- try(deserialize_rules(encoded, using: names))
+///   let actor = Actor(ForPerson(Principal("lee", "lab", ["editor"])), [])
+///   Ok(authorize_action(restored, actor, Action("read", "lab", None)))
+/// }
+/// ```
+pub fn serialize_rules(
+  rules: Rules(operation),
+  using names: RuleNames(operation),
+) -> Result(String, Error(RuleFault)) {
+  use mode <- try(
+    mode_to_json(rules.agent_default, names) |> map_error(rule_fault_to_error),
+  )
+  use entries <- try(
+    try_map(rules.entries, entry_to_json(_, names))
+    |> map_error(rule_fault_to_error),
+  )
+  Ok(
+    object([#("mode", mode), #("entries", preprocessed_array(entries))])
+    |> to_string,
+  )
+}
+
+/// Resolve all names against current registrations. A single error rejects
+/// the entire policy. Refuse the request on failure and report the cause
+/// privately. The harness authenticates the policy source and organization.
+///
+/// ### Restore rules by registered name <a href="https://github.com/TrustBound/dream_access/blob/1.0.0/test/snippets/saved.gleam"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a>
+///
+/// ```gleam
+/// import dream_access.{
+///   type RuleFault, type Verdict, Action, Actor, ForPerson, Principal, allow,
+///   authorize_action, create_rule_names, deserialize_rules, permission, role,
+///   rules, serialize_rules,
+/// }
+/// import dream_errors.{type Error}
+/// import gleam/option.{None}
+/// import gleam/result.{try}
+///
+/// pub fn saved() -> Result(Verdict, Error(RuleFault)) {
+///   let editor = role("editor")
+///   use names <- try(
+///     create_rule_names(operations: [#("read", "read")], matchers: [
+///       #("editor", editor),
+///     ]),
+///   )
+///   let policy = rules() |> allow(editor, to: permission("read"))
+///   use encoded <- try(serialize_rules(policy, using: names))
+///   use restored <- try(deserialize_rules(encoded, using: names))
+///   let actor = Actor(ForPerson(Principal("lee", "lab", ["editor"])), [])
+///   Ok(authorize_action(restored, actor, Action("read", "lab", None)))
+/// }
+/// ```
+pub fn deserialize_rules(
+  input: String,
+  using names: RuleNames(operation),
+) -> Result(Rules(operation), Error(RuleFault)) {
+  use data <- try(
+    parse(input, dynamic)
+    |> map_error(InvalidRuleJson)
+    |> map_error(rule_fault_to_error),
+  )
+  parse_rules(data, names) |> map_error(rule_fault_to_error)
+}
+
 fn has_item_requirement(entry: Entry(operation), operation: operation) -> Bool {
   case entry.permission {
     Permission(_, [], None) -> False
@@ -1134,4 +1323,297 @@ fn match_person(
     Owner -> owner == Some(person.id)
     _ -> False
   }
+}
+
+fn rule_fault_to_error(cause: RuleFault) -> Error(RuleFault) {
+  Invalid("Invalid saved authorization rules", cause)
+}
+
+fn build_names(
+  entries: List(#(String, value)),
+  kind: ReferenceKind,
+) -> Result(Names(value), RuleFault) {
+  try_fold(entries, Names(kind, new(), new()), add_name)
+}
+
+fn add_name(
+  names: Names(value),
+  entry: #(String, value),
+) -> Result(Names(value), RuleFault) {
+  let #(key, value) = entry
+  case has_key(names.by_name, key), has_key(names.by_value, value) {
+    False, False ->
+      Ok(Names(
+        names.kind,
+        insert(names.by_name, key, value),
+        insert(names.by_value, value, key),
+      ))
+    _, _ -> Error(AmbiguousReference(names.kind))
+  }
+}
+
+fn name_to_json(value: value, names: Names(value)) -> Result(Json, RuleFault) {
+  case get(names.by_value, value) {
+    Ok(name) -> Ok(string(name))
+    Error(Nil) -> Error(UnregisteredValue(names.kind))
+  }
+}
+
+fn mode_to_json(
+  mode: AgentDefault,
+  names: RuleNames(operation),
+) -> Result(Json, RuleFault) {
+  case mode {
+    NeedsRule -> Ok(object([#("type", string("needs_rule"))]))
+    Inherits -> Ok(object([#("type", string("inherits"))]))
+    AsksFirst(matcher) -> review_mode_to_json(matcher, names)
+  }
+}
+
+fn review_mode_to_json(
+  matcher: Matcher,
+  names: RuleNames(operation),
+) -> Result(Json, RuleFault) {
+  use reviewer <- try(name_to_json(matcher, names.matchers))
+  Ok(object([#("type", string("asks_first")), #("reviewer", reviewer)]))
+}
+
+fn entry_to_json(
+  entry: Entry(operation),
+  names: RuleNames(operation),
+) -> Result(Json, RuleFault) {
+  use Nil <- try(validate_conditions(entry.permission.conditions))
+  use who <- try(name_to_json(entry.matcher, names.matchers))
+  use operation <- try(name_to_json(
+    entry.permission.operation,
+    names.operations,
+  ))
+  use approval <- try(binding_to_json(entry.permission.approval, names))
+  Ok(
+    object([
+      #("effect", effect_to_json(entry.effect)),
+      #("matcher", who),
+      #("operation", operation),
+      #("approval", approval),
+      #("conditions", preprocessed_array([])),
+    ]),
+  )
+}
+
+fn validate_conditions(conditions: List(value)) -> Result(Nil, RuleFault) {
+  case conditions {
+    [] -> Ok(Nil)
+    [_, ..] -> Error(CodeOnlyCondition)
+  }
+}
+
+fn effect_to_json(effect: Effect) -> Json {
+  case effect {
+    Permit -> string("allow")
+    Refuse -> string("deny")
+  }
+}
+
+fn binding_to_json(
+  binding: Option(Approval),
+  names: RuleNames(operation),
+) -> Result(Json, RuleFault) {
+  case binding {
+    None -> Ok(null())
+    Some(approval) -> approval_to_json(approval, names)
+  }
+}
+
+fn approval_to_json(
+  approval: Approval,
+  names: RuleNames(operation),
+) -> Result(Json, RuleFault) {
+  case approval {
+    AnsweredBy(matcher) -> reviewer_to_json(matcher, names)
+    Outstanding(first, second) -> requirements_to_json(first, second, names)
+    ByPolicy(_) -> Error(UnknownApproval)
+  }
+}
+
+fn reviewer_to_json(
+  matcher: Matcher,
+  names: RuleNames(operation),
+) -> Result(Json, RuleFault) {
+  use reviewer <- try(name_to_json(matcher, names.matchers))
+  Ok(object([#("reviewer", reviewer)]))
+}
+
+fn requirements_to_json(
+  first: Approval,
+  second: Approval,
+  names: RuleNames(operation),
+) -> Result(Json, RuleFault) {
+  use left <- try(approval_to_json(first, names))
+  use right <- try(approval_to_json(second, names))
+  Ok(object([#("first", left), #("second", right)]))
+}
+
+fn parse_rules(
+  data: Dynamic,
+  names: RuleNames(operation),
+) -> Result(Rules(operation), RuleFault) {
+  use Nil <- try(validate_keys(data, ["entries", "mode"]))
+  use mode <- try(parse_member(data, "mode", dynamic))
+  use setting <- try(parse_mode(mode, names))
+  use entries <- try(parse_member(data, "entries", list(dynamic)))
+  use rules <- try(try_map(entries, parse_entry(_, names)))
+  Ok(Rules(rules, setting))
+}
+
+fn parse_member(
+  data: Dynamic,
+  key: String,
+  decoder: Decoder(value),
+) -> Result(value, RuleFault) {
+  run(data, at([key], decoder))
+  |> map_error(UnableToDecode)
+  |> map_error(InvalidRuleJson)
+}
+
+fn parse_keys(data: Dynamic) -> Result(List(String), RuleFault) {
+  use fields <- try(
+    run(data, dict(text, dynamic))
+    |> map_error(UnableToDecode)
+    |> map_error(InvalidRuleJson),
+  )
+  Ok(sort(keys(fields), compare))
+}
+
+fn validate_keys(
+  data: Dynamic,
+  expected: List(String),
+) -> Result(Nil, RuleFault) {
+  use fields <- try(parse_keys(data))
+  case fields == expected {
+    True -> Ok(Nil)
+    False -> Error(InvalidRuleShape)
+  }
+}
+
+fn parse_reference(
+  data: Dynamic,
+  key: String,
+  names: Names(value),
+) -> Result(value, RuleFault) {
+  use name <- try(parse_member(data, key, text))
+  case get(names.by_name, name) {
+    Ok(value) -> Ok(value)
+    Error(Nil) -> Error(UnknownReference(names.kind, name))
+  }
+}
+
+fn parse_mode(
+  data: Dynamic,
+  names: RuleNames(operation),
+) -> Result(AgentDefault, RuleFault) {
+  use kind <- try(parse_member(data, "type", text))
+  apply_mode_name(kind, data, names)
+}
+
+fn apply_mode_name(
+  kind: String,
+  data: Dynamic,
+  names: RuleNames(operation),
+) -> Result(AgentDefault, RuleFault) {
+  case kind {
+    "needs_rule" -> parse_plain_mode(data, NeedsRule)
+    "inherits" -> parse_plain_mode(data, Inherits)
+    "asks_first" -> parse_review_mode(data, names)
+    _ -> Error(UnknownMode)
+  }
+}
+
+fn parse_plain_mode(
+  data: Dynamic,
+  mode: AgentDefault,
+) -> Result(AgentDefault, RuleFault) {
+  use Nil <- try(validate_keys(data, ["type"]))
+  Ok(mode)
+}
+
+fn parse_review_mode(
+  data: Dynamic,
+  names: RuleNames(operation),
+) -> Result(AgentDefault, RuleFault) {
+  use Nil <- try(validate_keys(data, ["reviewer", "type"]))
+  parse_reference(data, "reviewer", names.matchers) |> map(AsksFirst)
+}
+
+fn parse_entry(
+  data: Dynamic,
+  names: RuleNames(operation),
+) -> Result(Entry(operation), RuleFault) {
+  use Nil <- try(
+    validate_keys(data, [
+      "approval",
+      "conditions",
+      "effect",
+      "matcher",
+      "operation",
+    ]),
+  )
+  use conditions <- try(parse_member(data, "conditions", list(dynamic)))
+  use Nil <- try(validate_conditions(conditions))
+  use effect <- try(parse_member(data, "effect", text))
+  use decision <- try(parse_effect(effect))
+  use who <- try(parse_reference(data, "matcher", names.matchers))
+  use operation <- try(parse_reference(data, "operation", names.operations))
+  use binding <- try(parse_member(data, "approval", optional(dynamic)))
+  use approval <- try(parse_binding(binding, names))
+  Ok(Entry(who, Permission(operation, [], approval), decision))
+}
+
+fn parse_effect(effect: String) -> Result(Effect, RuleFault) {
+  case effect {
+    "allow" -> Ok(Permit)
+    "deny" -> Ok(Refuse)
+    _ -> Error(UnknownEffect)
+  }
+}
+
+fn parse_binding(
+  binding: Option(Dynamic),
+  names: RuleNames(operation),
+) -> Result(Option(Approval), RuleFault) {
+  case binding {
+    None -> Ok(None)
+    Some(data) -> parse_approval(data, names) |> map(Some)
+  }
+}
+
+fn parse_approval(
+  data: Dynamic,
+  names: RuleNames(operation),
+) -> Result(Approval, RuleFault) {
+  use fields <- try(parse_keys(data))
+  apply_approval_fields(fields, data, names)
+}
+
+fn apply_approval_fields(
+  fields: List(String),
+  data: Dynamic,
+  names: RuleNames(operation),
+) -> Result(Approval, RuleFault) {
+  case fields {
+    ["reviewer"] ->
+      parse_reference(data, "reviewer", names.matchers) |> map(AnsweredBy)
+    ["first", "second"] -> parse_requirements(data, names)
+    _ -> Error(UnknownApproval)
+  }
+}
+
+fn parse_requirements(
+  data: Dynamic,
+  names: RuleNames(operation),
+) -> Result(Approval, RuleFault) {
+  use first <- try(parse_member(data, "first", dynamic))
+  use left <- try(parse_approval(first, names))
+  use second <- try(parse_member(data, "second", dynamic))
+  use right <- try(parse_approval(second, names))
+  Ok(Outstanding(left, right))
 }

@@ -208,3 +208,32 @@ pub fn scope() -> Access {
   // -> OwnAccess("studio", "kim")
 }
 ```
+
+Register a stable name for each typed operation and complete matcher, including delegation paths and reviewers. Save only rules without code conditions. Keep the trusted registry separate from the stored JSON and never reassign a name to a different meaning. At load time, deny the request on any error. Authenticate the source and organization in the harness. Keep base denials and review requirements in force.
+
+### Restore rules by registered name <a href="https://github.com/TrustBound/dream_access/blob/1.0.0/test/snippets/saved.gleam"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a>
+
+```gleam
+import dream_access.{
+  type RuleFault, type Verdict, Action, Actor, ForPerson, Principal, allow,
+  authorize_action, create_rule_names, deserialize_rules, permission, role,
+  rules, serialize_rules,
+}
+import dream_errors.{type Error}
+import gleam/option.{None}
+import gleam/result.{try}
+
+pub fn saved() -> Result(Verdict, Error(RuleFault)) {
+  let editor = role("editor")
+  use names <- try(
+    create_rule_names(operations: [#("read", "read")], matchers: [
+      #("editor", editor),
+    ]),
+  )
+  let policy = rules() |> allow(editor, to: permission("read"))
+  use encoded <- try(serialize_rules(policy, using: names))
+  use restored <- try(deserialize_rules(encoded, using: names))
+  let actor = Actor(ForPerson(Principal("lee", "lab", ["editor"])), [])
+  Ok(authorize_action(restored, actor, Action("read", "lab", None)))
+}
+```

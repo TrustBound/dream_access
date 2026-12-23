@@ -1,21 +1,29 @@
 //// Exercise authorization only through the public interface.
 
 import dream_access.{
-  type Action, type Actor, Action, Actor, Allow, AnsweredBy, AsItself, Ask,
-  AsksFirst, ByPolicy, Deny, ForPerson, FullAccess, GrantId, Inherits, NeedsRule,
-  NoAccess, Outstanding, OwnAccess, Principal, Queryable, RequiresItem,
-  ReviewPolicyRef, StandingInFor, add_approval, allow, anyone, ask,
+  type Action, type Actor, type RuleFault, type RuleNames, type Rules, Action,
+  Actor, Allow, AmbiguousReference, AnsweredBy, AsItself, Ask, AsksFirst,
+  ByPolicy, CodeOnlyCondition, Deny, ForPerson, FullAccess, GrantId, Inherits,
+  InvalidRuleJson, InvalidRuleShape, MatcherName, NeedsRule, NoAccess,
+  OperationName, Outstanding, OwnAccess, Principal, Queryable, RequiresItem,
+  ReviewPolicyRef, StandingInFor, UnknownApproval, UnknownEffect, UnknownMode,
+  UnknownReference, UnregisteredValue, add_approval, allow, anyone, ask,
   authorize_access, authorize_action, create_any_agent_matcher,
-  create_review_requirement, deny, directly, get_agent_default, itself, owner,
-  permission, role, rules, set_agent_default, through, validate_access, when,
+  create_review_requirement, create_rule_names, deny, deserialize_rules,
+  directly, get_agent_default, itself, owner, permission, role, rules,
+  serialize_rules, set_agent_default, through, validate_access, when,
 }
+import dream_errors.{type Error, Invalid}
 import dream_test/coverage.{json_path, minimum_percent, show_missing}
 import dream_test/matchers.{be_equal, or_fail_with, should}
 import dream_test/reporters/bdd
 import dream_test/runner.{exit_on_failure, results_reporters, run}
 import dream_test/suite.{type TestSuite}
 import dream_test/unit.{describe, it}
+import gleam/dynamic/decode.{DecodeError}
+import gleam/json.{UnableToDecode, UnexpectedEndOfInput}
 import gleam/option.{None, Some}
+import gleam/result.{map, try}
 import snippets/basic.{basic}
 import snippets/condition.{condition}
 import snippets/delegation.{delegation}
@@ -24,16 +32,18 @@ import snippets/policy.{policy}
 import snippets/queryable.{queryable}
 import snippets/reload.{reload}
 import snippets/review.{review}
+import snippets/saved.{saved}
 import snippets/scope.{scope}
 import snippets/self.{self}
 
 type Operation {
   Read
   Edit
+  Remove
 }
 
 pub fn main() {
-  runner.new([tests(), mode_tests(), access_tests()])
+  runner.new([tests(), mode_tests(), access_tests(), saved_tests()])
   |> results_reporters([bdd.new()])
   |> runner.coverage(
     coverage.new()
@@ -2303,4 +2313,698 @@ fn access_tests() -> TestSuite {
       )
     }),
   ])
+}
+
+fn saved_tests() -> TestSuite {
+  describe("Stored authorization rules", [
+    it("use the registered matcher from the guide", fn() {
+      // Act
+      let actual = saved()
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Ok(Allow))
+      |> or_fail_with(
+        "Expected the operation to use the registered matcher from the guide",
+      )
+    }),
+    it("preserve a denial alongside an editor grant", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(role("editor"), to: permission(Read))
+        |> deny(anyone(), to: permission(Read))
+      let actor = Actor(ForPerson(Principal("lee", "lab", ["editor"])), [])
+      let action = Action(Read, "lab", None)
+
+      // Act
+      let actual = restore(policy) |> map(authorize_action(_, actor, action))
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Ok(Deny("An explicit deny rule applies.")))
+      |> or_fail_with(
+        "Expected the operation to preserve a denial alongside an editor grant",
+      )
+    }),
+    it("preserve the delegated reader path", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(role("editor"), to: permission(Read))
+        |> allow(through(role("editor"), "reader"), to: permission(Read))
+      let actor =
+        Actor(ForPerson(Principal("lee", "lab", ["editor"])), ["reader"])
+      let action = Action(Read, "lab", None)
+
+      // Act
+      let actual = restore(policy) |> map(authorize_action(_, actor, action))
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Ok(Allow))
+      |> or_fail_with(
+        "Expected the operation to preserve the delegated reader path",
+      )
+    }),
+    it("preserve unmatched delegation under explicit rules", fn() {
+      // Arrange
+      let policy = rules() |> allow(role("editor"), to: permission(Read))
+      let actor =
+        Actor(ForPerson(Principal("lee", "lab", ["editor"])), ["reader"])
+      let action = Action(Read, "lab", None)
+
+      // Act
+      let actual = restore(policy) |> map(authorize_action(_, actor, action))
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(
+        Ok(Deny("Add an allow rule with through for this agent and operation.")),
+      )
+      |> or_fail_with(
+        "Expected the operation to preserve unmatched delegation under explicit rules",
+      )
+    }),
+    it("preserve inherited access on reload", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(role("editor"), to: permission(Read))
+        |> set_agent_default(Inherits)
+      let actor =
+        Actor(ForPerson(Principal("lee", "lab", ["editor"])), ["reader"])
+      let action = Action(Read, "lab", None)
+
+      // Act
+      let actual = restore(policy) |> map(authorize_action(_, actor, action))
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Ok(Allow))
+      |> or_fail_with(
+        "Expected the operation to preserve inherited access on reload",
+      )
+    }),
+    it("preserve review before delegated access", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(role("editor"), to: permission(Read))
+        |> set_agent_default(AsksFirst(role("reviewer")))
+      let actor =
+        Actor(ForPerson(Principal("lee", "lab", ["editor"])), ["reader"])
+      let action = Action(Read, "lab", None)
+
+      // Act
+      let actual = restore(policy) |> map(authorize_action(_, actor, action))
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Ok(Ask(AnsweredBy(role("reviewer")))))
+      |> or_fail_with(
+        "Expected the operation to preserve review before delegated access",
+      )
+    }),
+    it("preserve the operation identity", fn() {
+      // Arrange
+      let policy = rules() |> allow(role("editor"), to: permission(Read))
+      let actor = Actor(ForPerson(Principal("lee", "lab", ["editor"])), [])
+      let action = Action(Edit, "lab", None)
+
+      // Act
+      let actual = restore(policy) |> map(authorize_action(_, actor, action))
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(
+        Ok(Deny("Add an allow rule for this authority and operation.")),
+      )
+      |> or_fail_with(
+        "Expected the operation to preserve the operation identity",
+      )
+    }),
+    it("keep named owner access", fn() {
+      // Arrange
+      let policy = rules() |> allow(owner(), to: permission(Read))
+      let actor = Actor(ForPerson(Principal("lee", "lab", ["editor"])), [])
+      let action = Action(Read, "lab", Some("lee"))
+
+      // Act
+      let actual = restore(policy) |> map(authorize_action(_, actor, action))
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Ok(Allow))
+      |> or_fail_with("Expected the operation to keep named owner access")
+    }),
+    it("require a stored reviewer", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(
+          anyone(),
+          to: add_approval(permission(Read), ask(answered_by: role("reviewer"))),
+        )
+      let actor = Actor(ForPerson(Principal("lee", "lab", ["editor"])), [])
+      let action = Action(Read, "lab", None)
+
+      // Act
+      let actual = restore(policy) |> map(authorize_action(_, actor, action))
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Ok(Ask(AnsweredBy(role("reviewer")))))
+      |> or_fail_with("Expected the operation to require a stored reviewer")
+    }),
+    it("carry both outstanding reviewer bindings in order", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(
+          anyone(),
+          to: permission(Read)
+            |> add_approval(ask(answered_by: role("reviewer")))
+            |> add_approval(ask(answered_by: role("editor"))),
+        )
+      let actor = Actor(ForPerson(Principal("lee", "lab", ["editor"])), [])
+      let action = Action(Read, "lab", None)
+
+      // Act
+      let actual = restore(policy) |> map(authorize_action(_, actor, action))
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(
+        Ok(
+          Ask(Outstanding(
+            AnsweredBy(role("reviewer")),
+            AnsweredBy(role("editor")),
+          )),
+        ),
+      )
+      |> or_fail_with(
+        "Expected the operation to carry both outstanding reviewer bindings in order",
+      )
+    }),
+    it("preserve the order across separate review entries", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(
+          anyone(),
+          to: add_approval(permission(Read), ask(answered_by: role("reviewer"))),
+        )
+        |> allow(
+          anyone(),
+          to: add_approval(permission(Read), ask(answered_by: role("editor"))),
+        )
+      let actor = Actor(ForPerson(Principal("lee", "lab", ["editor"])), [])
+      let action = Action(Read, "lab", None)
+
+      // Act
+      let actual = restore(policy) |> map(authorize_action(_, actor, action))
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(
+        Ok(
+          Ask(Outstanding(
+            AnsweredBy(role("reviewer")),
+            AnsweredBy(role("editor")),
+          )),
+        ),
+      )
+      |> or_fail_with(
+        "Expected the operation to preserve the order across separate review entries",
+      )
+    }),
+    it("preserve owner scope after loading a query rule", fn() {
+      // Arrange
+      let policy = rules() |> allow(owner(), to: permission(Read))
+      let actor = Actor(ForPerson(Principal("lee", "lab", [])), [])
+
+      // Act
+      let actual = restore(policy) |> map(authorize_access(_, actor, Read))
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(Ok(OwnAccess("lab", "lee")))
+      |> or_fail_with(
+        "Expected the operation to preserve owner scope after loading a query rule",
+      )
+    }),
+    it("reject duplicate operation names", fn() {
+      // Arrange
+      let bindings = [#("access", Read), #("access", Edit)]
+
+      // Act
+      let actual = create_rule_names(operations: bindings, matchers: [])
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(
+        Error(Invalid(
+          "Invalid saved authorization rules",
+          AmbiguousReference(OperationName),
+        )),
+      )
+      |> or_fail_with(
+        "Expected the operation to reject duplicate operation names",
+      )
+    }),
+    it("reject ambiguous names for the same matcher", fn() {
+      // Arrange
+      let bindings = [#("x", anyone()), #("y", anyone())]
+
+      // Act
+      let actual =
+        create_rule_names(operations: [#("read", Read)], matchers: bindings)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(
+        Error(Invalid(
+          "Invalid saved authorization rules",
+          AmbiguousReference(MatcherName),
+        )),
+      )
+      |> or_fail_with(
+        "Expected the operation to reject ambiguous names for the same matcher",
+      )
+    }),
+    it("refuse to save a code-only condition", fn() {
+      // Arrange
+      let policy =
+        rules() |> deny(anyone(), to: when(permission(Read), is_guest))
+
+      // Act
+      let actual = save(policy)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(
+        Error(Invalid("Invalid saved authorization rules", CodeOnlyCondition)),
+      )
+      |> or_fail_with(
+        "Expected the operation to refuse to save a code-only condition",
+      )
+    }),
+    it("refuse to save a missing operation", fn() {
+      // Arrange
+      let policy = rules() |> allow(anyone(), to: permission(Remove))
+
+      // Act
+      let actual = save(policy)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(
+        Error(Invalid(
+          "Invalid saved authorization rules",
+          UnregisteredValue(OperationName),
+        )),
+      )
+      |> or_fail_with(
+        "Expected the operation to refuse to save a missing operation",
+      )
+    }),
+    it("refuse to save an unregistered subject", fn() {
+      // Arrange
+      let policy = rules() |> allow(role("removed"), to: permission(Read))
+
+      // Act
+      let actual = save(policy)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(
+        Error(Invalid(
+          "Invalid saved authorization rules",
+          UnregisteredValue(MatcherName),
+        )),
+      )
+      |> or_fail_with(
+        "Expected the operation to refuse to save an unregistered subject",
+      )
+    }),
+    it("refuse to save a missing reviewer", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(
+          anyone(),
+          to: add_approval(permission(Read), ask(answered_by: role("removed"))),
+        )
+
+      // Act
+      let actual = save(policy)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(
+        Error(Invalid(
+          "Invalid saved authorization rules",
+          UnregisteredValue(MatcherName),
+        )),
+      )
+      |> or_fail_with(
+        "Expected the operation to refuse to save a missing reviewer",
+      )
+    }),
+    it("refuse to save an unregistered review policy", fn() {
+      // Arrange
+      let policy =
+        rules()
+        |> allow(
+          anyone(),
+          to: add_approval(
+            permission(Read),
+            create_review_requirement(policy: ReviewPolicyRef("p", "v")),
+          ),
+        )
+
+      // Act
+      let actual = save(policy)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(
+        Error(Invalid("Invalid saved authorization rules", UnknownApproval)),
+      )
+      |> or_fail_with(
+        "Expected the operation to refuse to save an unregistered review policy",
+      )
+    }),
+    it("reject an unknown operation", fn() {
+      // Arrange
+      let input =
+        "{\"mode\":{\"type\":\"needs_rule\"},\"entries\":[{\"operation\":\"read\",\"matcher\":\"any\",\"effect\":\"allow\",\"conditions\":[],\"approval\":null},{\"operation\":\"missing\",\"matcher\":\"any\",\"effect\":\"allow\",\"conditions\":[],\"approval\":null}]}"
+
+      // Act
+      let actual = load(input)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(
+        Error(Invalid(
+          "Invalid saved authorization rules",
+          UnknownReference(OperationName, "missing"),
+        )),
+      )
+      |> or_fail_with("Expected the operation to reject an unknown operation")
+    }),
+    it("reject a missing denial subject without keeping the grant", fn() {
+      // Arrange
+      let input =
+        "{\"mode\":{\"type\":\"needs_rule\"},\"entries\":[{\"operation\":\"read\",\"matcher\":\"any\",\"effect\":\"allow\",\"conditions\":[],\"approval\":null},{\"operation\":\"read\",\"matcher\":\"gone\",\"effect\":\"deny\",\"conditions\":[],\"approval\":null}]}"
+
+      // Act
+      let actual = load(input)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(
+        Error(Invalid(
+          "Invalid saved authorization rules",
+          UnknownReference(MatcherName, "gone"),
+        )),
+      )
+      |> or_fail_with(
+        "Expected the operation to reject a missing denial subject without keeping the grant",
+      )
+    }),
+    it("reject an unknown effect", fn() {
+      // Arrange
+      let input =
+        "{\"mode\":{\"type\":\"needs_rule\"},\"entries\":[{\"operation\":\"read\",\"matcher\":\"any\",\"effect\":\"allow\",\"conditions\":[],\"approval\":null},{\"operation\":\"read\",\"matcher\":\"any\",\"effect\":\"permit_later\",\"conditions\":[],\"approval\":null}]}"
+
+      // Act
+      let actual = load(input)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(
+        Error(Invalid("Invalid saved authorization rules", UnknownEffect)),
+      )
+      |> or_fail_with("Expected the operation to reject an unknown effect")
+    }),
+    it("reject an unknown reviewer", fn() {
+      // Arrange
+      let input =
+        "{\"mode\":{\"type\":\"needs_rule\"},\"entries\":[{\"operation\":\"read\",\"matcher\":\"any\",\"effect\":\"allow\",\"conditions\":[],\"approval\":null},{\"operation\":\"read\",\"matcher\":\"any\",\"effect\":\"allow\",\"conditions\":[],\"approval\":{\"reviewer\":\"lost\"}}]}"
+
+      // Act
+      let actual = load(input)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(
+        Error(Invalid(
+          "Invalid saved authorization rules",
+          UnknownReference(MatcherName, "lost"),
+        )),
+      )
+      |> or_fail_with("Expected the operation to reject an unknown reviewer")
+    }),
+    it("reject an unknown nested reviewer", fn() {
+      // Arrange
+      let input =
+        "{\"mode\":{\"type\":\"needs_rule\"},\"entries\":[{\"operation\":\"read\",\"matcher\":\"any\",\"effect\":\"allow\",\"conditions\":[],\"approval\":null},{\"operation\":\"read\",\"matcher\":\"any\",\"effect\":\"allow\",\"conditions\":[],\"approval\":{\"first\":{\"reviewer\":\"reviewer\"},\"second\":{\"reviewer\":\"lost\"}}}]}"
+
+      // Act
+      let actual = load(input)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(
+        Error(Invalid(
+          "Invalid saved authorization rules",
+          UnknownReference(MatcherName, "lost"),
+        )),
+      )
+      |> or_fail_with(
+        "Expected the operation to reject an unknown nested reviewer",
+      )
+    }),
+    it("reject an unsupported approval variant", fn() {
+      // Arrange
+      let input =
+        "{\"mode\":{\"type\":\"needs_rule\"},\"entries\":[{\"operation\":\"read\",\"matcher\":\"any\",\"effect\":\"allow\",\"conditions\":[],\"approval\":null},{\"operation\":\"read\",\"matcher\":\"any\",\"effect\":\"allow\",\"conditions\":[],\"approval\":{\"operator\":true}}]}"
+
+      // Act
+      let actual = load(input)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(
+        Error(Invalid("Invalid saved authorization rules", UnknownApproval)),
+      )
+      |> or_fail_with(
+        "Expected the operation to reject an unsupported approval variant",
+      )
+    }),
+    it("reject a named condition with no code binding", fn() {
+      // Arrange
+      let input =
+        "{\"mode\":{\"type\":\"needs_rule\"},\"entries\":[{\"operation\":\"read\",\"matcher\":\"any\",\"effect\":\"allow\",\"conditions\":[],\"approval\":null},{\"operation\":\"read\",\"matcher\":\"any\",\"effect\":\"allow\",\"conditions\":[\"is_current\"],\"approval\":null}]}"
+
+      // Act
+      let actual = load(input)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(
+        Error(Invalid("Invalid saved authorization rules", CodeOnlyCondition)),
+      )
+      |> or_fail_with(
+        "Expected the operation to reject a named condition with no code binding",
+      )
+    }),
+    it("reject an unrecognized restriction", fn() {
+      // Arrange
+      let input =
+        "{\"mode\":{\"type\":\"needs_rule\"},\"entries\":[{\"operation\":\"read\",\"matcher\":\"any\",\"effect\":\"allow\",\"conditions\":[],\"approval\":null},{\"operation\":\"read\",\"matcher\":\"any\",\"effect\":\"allow\",\"conditions\":[],\"approval\":null,\"unless\":\"excluded\"}]}"
+
+      // Act
+      let actual = load(input)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(
+        Error(Invalid("Invalid saved authorization rules", InvalidRuleShape)),
+      )
+      |> or_fail_with(
+        "Expected the operation to reject an unrecognized restriction",
+      )
+    }),
+    it("reject a missing approval field", fn() {
+      // Arrange
+      let input =
+        "{\"mode\":{\"type\":\"needs_rule\"},\"entries\":[{\"operation\":\"read\",\"matcher\":\"any\",\"effect\":\"allow\",\"conditions\":[],\"approval\":null},{\"operation\":\"read\",\"matcher\":\"any\",\"effect\":\"allow\",\"conditions\":[]}]}"
+
+      // Act
+      let actual = load(input)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(
+        Error(Invalid("Invalid saved authorization rules", InvalidRuleShape)),
+      )
+      |> or_fail_with(
+        "Expected the operation to reject a missing approval field",
+      )
+    }),
+    it("reject an unknown delegation mode", fn() {
+      // Arrange
+      let input =
+        "{\"mode\":{\"type\":\"automatic\"},\"entries\":[{\"operation\":\"read\",\"matcher\":\"any\",\"effect\":\"allow\",\"conditions\":[],\"approval\":null}]}"
+
+      // Act
+      let actual = load(input)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(
+        Error(Invalid("Invalid saved authorization rules", UnknownMode)),
+      )
+      |> or_fail_with(
+        "Expected the operation to reject an unknown delegation mode",
+      )
+    }),
+    it("reject a missing mode reviewer", fn() {
+      // Arrange
+      let input =
+        "{\"mode\":{\"type\":\"asks_first\",\"reviewer\":\"gone\"},\"entries\":[{\"operation\":\"read\",\"matcher\":\"any\",\"effect\":\"allow\",\"conditions\":[],\"approval\":null}]}"
+
+      // Act
+      let actual = load(input)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(
+        Error(Invalid(
+          "Invalid saved authorization rules",
+          UnknownReference(MatcherName, "gone"),
+        )),
+      )
+      |> or_fail_with(
+        "Expected the operation to reject a missing mode reviewer",
+      )
+    }),
+    it("reject extra delegation parameters", fn() {
+      // Arrange
+      let input =
+        "{\"mode\":{\"type\":\"inherits\",\"extra\":true},\"entries\":[{\"operation\":\"read\",\"matcher\":\"any\",\"effect\":\"allow\",\"conditions\":[],\"approval\":null}]}"
+
+      // Act
+      let actual = load(input)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(
+        Error(Invalid("Invalid saved authorization rules", InvalidRuleShape)),
+      )
+      |> or_fail_with(
+        "Expected the operation to reject extra delegation parameters",
+      )
+    }),
+    it("reject truncated rule JSON", fn() {
+      // Arrange
+      let input = "{"
+
+      // Act
+      let actual = load(input)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(
+        Error(Invalid(
+          "Invalid saved authorization rules",
+          InvalidRuleJson(UnexpectedEndOfInput),
+        )),
+      )
+      |> or_fail_with("Expected the operation to reject truncated rule JSON")
+    }),
+    it("reject a non-text rule effect", fn() {
+      // Arrange
+      let input =
+        "{\"mode\":{\"type\":\"needs_rule\"},\"entries\":[{\"operation\":\"read\",\"matcher\":\"any\",\"effect\":\"allow\",\"conditions\":[],\"approval\":null},{\"operation\":\"read\",\"matcher\":\"any\",\"effect\":1,\"conditions\":[],\"approval\":null}]}"
+
+      // Act
+      let actual = load(input)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(
+        Error(Invalid(
+          "Invalid saved authorization rules",
+          InvalidRuleJson(
+            UnableToDecode([DecodeError("String", "Int", ["effect"])]),
+          ),
+        )),
+      )
+      |> or_fail_with("Expected the operation to reject a non-text rule effect")
+    }),
+  ])
+}
+
+fn registry() -> Result(RuleNames(Operation), Error(RuleFault)) {
+  create_rule_names(operations: [#("read", Read), #("edit", Edit)], matchers: [
+    #("any", anyone()),
+    #("editor", role("editor")),
+    #("reviewer", role("reviewer")),
+    #("reader", through(role("editor"), "reader")),
+    #("owner", owner()),
+  ])
+}
+
+fn save(policy: Rules(Operation)) -> Result(String, Error(RuleFault)) {
+  use names <- try(registry())
+  serialize_rules(policy, using: names)
+}
+
+fn load(input: String) -> Result(Rules(Operation), Error(RuleFault)) {
+  use names <- try(registry())
+  deserialize_rules(input, using: names)
+}
+
+fn restore(
+  policy: Rules(Operation),
+) -> Result(Rules(Operation), Error(RuleFault)) {
+  use stored <- try(save(policy))
+  load(stored)
 }
