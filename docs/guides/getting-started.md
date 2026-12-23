@@ -101,3 +101,35 @@ pub fn self() -> Verdict {
   // -> Allow
 }
 ```
+
+An Ask is an outstanding requirement. The caller chooses how to present the question, combine requirements and verify evidence for this action. Never perform a write on an Ask. A denial takes precedence over review, and a plain allow cannot discard a review. A policy reference identifies a specific implementation and version supplied by the application.
+
+### Request a reviewer without starting a queue <a href="https://github.com/TrustBound/dream_access/blob/1.0.0/test/snippets/review.gleam"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a>
+
+```gleam
+import dream_access.{
+  type Verdict, Action, Actor, ForPerson, Principal, add_approval, allow, anyone,
+  ask, authorize_action, permission, role, rules,
+}
+import gleam/option.{None}
+
+pub fn review() -> Verdict {
+  let approval = ask(answered_by: role("reviewer"))
+  let policy =
+    rules() |> allow(anyone(), to: add_approval(permission("edit"), approval))
+  let actor = Actor(ForPerson(Principal("sam", "studio", [])), [])
+  authorize_action(policy, actor, Action("edit", "studio", None))
+  // -> Ask(approval)
+}
+```
+
+### Bind a specific application policy version <a href="https://github.com/TrustBound/dream_access/blob/1.0.0/test/snippets/policy.gleam"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a>
+
+```gleam
+import dream_access.{type Approval, ReviewPolicyRef, create_review_requirement}
+
+pub fn policy() -> Approval {
+  create_review_requirement(policy: ReviewPolicyRef("editorial", "v2"))
+  // -> ByPolicy(ReviewPolicyRef("editorial", "v2"))
+}
+```
