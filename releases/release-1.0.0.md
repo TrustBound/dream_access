@@ -25,7 +25,7 @@ Dream Access evaluates typed permissions for people and agents. The caller suppl
 
 ## Testing
 
-Run `make check` on the candidate. Record measured results and the test machine here before tagging.
+Run `make check` and `python3 scripts/verify-checks.py` on the candidate. Record the standalone consumer’s resolved packages and verify Dream Standards registration before publication. Record measured results and the test machine here before tagging.
 
 ## Upgrading
 

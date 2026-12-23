@@ -70,6 +70,7 @@ jobs:
             test -n "$HEXPM_READ_API_KEY" || { echo "Missing HEX_READ_API_KEY"; exit 1; }
           fi
           gleam deps download
+          (cd scripts/consumer && gleam deps download)
 
       - name: Check native coverage support
         # Coverage counts lines with the native line counters of the BEAM,
