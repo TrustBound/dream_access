@@ -2,11 +2,15 @@
 
 [Usage](#usage) · [Standalone package](#standalone-package) · [Examples](#examples) · [Delegate to one registered agent](#delegate-to-one-registered-agent)
 
+<a id="usage"></a>
+
 ## Usage
 
 Choose the rule set for the authenticated organization. Resolve the resource owner and current roles on the server. A delegated request needs permission for the person and each agent in its path. A stand-in needs a current grant verified by the caller. Check membership and sponsor status again before applying a write. A self-authorized agent has only its own rules. Its sponsors do not supply their permissions.
 
 Use comparable operation values. Keep callbacks free of side effects. A Deny verdict includes a safe reason. Treat every refusal as final for the current request.
+
+<a id="standalone-package"></a>
 
 ## Standalone package
 
@@ -18,6 +22,8 @@ The [downstream project](https://github.com/TrustBound/dream_access/blob/8dcc284
 4. A member may act through the registered agent. Replacing the agent with a different reference produces a refusal. The comparison helper can test that verdict without exposing its message.
 
 From the repository root, run `python3 scripts/check-consumer.py` to build and execute this example. The check reports [all resolved packages](https://github.com/TrustBound/dream_access/blob/8dcc2846f5f6806989566f6cc30144d856d21a85/scripts/consumer/manifest.toml) so you can verify the boundary independently of the library's development tools.
+
+<a id="examples"></a>
 
 ## Examples
 
@@ -364,6 +370,8 @@ pub fn identity(stored_id: Uuid) -> #(Matcher, Uuid) {
   #(through(anyone(), support), get_agent_id(support))
 }
 ```
+
+<a id="delegate-to-one-registered-agent"></a>
 
 ## Delegate to one registered agent
 

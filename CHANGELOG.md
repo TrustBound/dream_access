@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- Restore section navigation and the Getting started link in the generated guides.
+
 ### Added
 
 - Explain how a standalone consumer combines saved rules, delegation, shared readers and review. List all runtime dependencies.
