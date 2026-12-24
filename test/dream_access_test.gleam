@@ -11,12 +11,13 @@ import dream_access.{
   NoAudience, OperationName, Outstanding, OwnAccess, OwnedRows, Principal,
   Queryable, RequiresItem, ReviewPolicyRef, SharedAccess, StandingInFor,
   UnknownApproval, UnknownEffect, UnknownMode, UnknownReference, Unmatched,
-  UnregisteredPolicy, UnregisteredValue, add_approval, add_review_policy, allow,
-  anyone, ask, authorize_access, authorize_action, authorize_audience,
-  authorize_with_audit, create_agent_ref, create_any_agent_matcher,
-  create_review_requirement, create_rule_names, deny, deserialize_rules,
-  directly, get_agent_default, get_agent_id, itself, owner, permission, role,
-  rules, serialize_rules, set_agent_default, through, validate_access, when,
+  UnregisteredPolicy, UnregisteredValue, add_approval, add_review_policy,
+  add_rule_entries, allow, anyone, ask, authorize_access, authorize_action,
+  authorize_audience, authorize_with_audit, create_agent_ref,
+  create_any_agent_matcher, create_review_requirement, create_rule_names, deny,
+  deserialize_rules, directly, get_agent_default, get_agent_id, itself, owner,
+  permission, role, rules, serialize_rules, set_agent_default, through,
+  validate_access, when,
 }
 import dream_access/testing_test
 import dream_errors.{type Error, Invalid}
@@ -32,6 +33,7 @@ import gleam/json.{UnableToDecode, UnexpectedEndOfInput}
 import gleam/list.{all, any, contains, fold}
 import gleam/option.{None, Some}
 import gleam/result.{map, try}
+import snippets/apply_saved_entries.{apply_saved_entries}
 import snippets/audience.{audience}
 import snippets/audit.{audit}
 import snippets/basic.{basic}
@@ -2356,6 +2358,149 @@ fn access_tests() -> TestSuite {
 
 fn saved_tests() -> TestSuite {
   describe("Stored authorization rules", [
+    it("preserve an explicit base denial against a saved grant", fn() {
+      // Arrange
+      let base = rules() |> deny(anyone(), to: permission(Read))
+      let local = rules() |> allow(role("editor"), to: permission(Read))
+      let assert Ok(names) = registry()
+      let assert Ok(stored) = save(local)
+      let assert Ok(combined) = apply_saved_entries(base, stored, names)
+      let actor = Actor(ForPerson(Principal("lee", "lab", ["editor"])), [])
+      let action = Action(Read, "lab", None)
+
+      // Act
+      let actual = authorize_with_audit(combined, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(AuditRecord(
+        actor,
+        action,
+        Deny("An explicit deny rule applies."),
+        MatchedRule(1, anyone(), []),
+      ))
+      |> or_fail_with("Keep the decisive denial in the combined snapshot")
+    }),
+    it("apply a saved denial over an existing grant", fn() {
+      // Arrange
+      let base = rules() |> allow(anyone(), to: permission(Read))
+      let assert Ok(local) =
+        restore(rules() |> deny(role("editor"), to: permission(Read)))
+      let combined = add_rule_entries(base, from: local)
+      let actor = Actor(ForPerson(Principal("lee", "lab", ["editor"])), [])
+      let action = Action(Read, "lab", None)
+
+      // Act
+      let actual = authorize_with_audit(combined, actor, action)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(AuditRecord(
+        actor,
+        action,
+        Deny("An explicit deny rule applies."),
+        MatchedRule(0, role("editor"), []),
+      ))
+      |> or_fail_with("Organization denials must remain effective")
+    }),
+    it(
+      "retain a base approval requirement when a saved entry grants access",
+      fn() {
+        // Arrange
+        let review = ask(answered_by: role("reviewer"))
+        let base =
+          rules()
+          |> allow(anyone(), to: permission(Read) |> add_approval(review))
+        let assert Ok(local) =
+          restore(rules() |> allow(role("editor"), to: permission(Read)))
+        let combined = add_rule_entries(base, from: local)
+        let actor = Actor(ForPerson(Principal("lee", "lab", ["editor"])), [])
+
+        // Act
+        let actual =
+          authorize_action(combined, actor, Action(Read, "lab", None))
+
+        // Assert
+        actual
+        |> should
+        |> be_equal(Ask(review))
+        |> or_fail_with(
+          "A later permission cannot discharge an outstanding review",
+        )
+      },
+    ),
+    it("preserve the selected base delegation mode with an empty source", fn() {
+      // Arrange
+      let mode = AsksFirst(role("reviewer"))
+      let base =
+        rules()
+        |> set_agent_default(mode)
+        |> allow(anyone(), to: permission(Read))
+      let source = rules() |> set_agent_default(Inherits)
+      let actor = Actor(ForPerson(Principal("lee", "lab", [])), [reader_ref()])
+      let combined = add_rule_entries(base, from: source)
+
+      // Act
+      let actual = #(
+        get_agent_default(combined),
+        authorize_action(combined, actor, Action(Read, "lab", None)),
+      )
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(#(mode, Ask(ask(answered_by: role("reviewer")))))
+      |> or_fail_with(
+        "Copying entries cannot import a different delegation mode",
+      )
+    }),
+    it("preserve the exact declaration order of each set of entries", fn() {
+      // Arrange
+      let base = rules() |> allow(role("editor"), to: permission(Read))
+      let source =
+        rules()
+        |> deny(role("reviewer"), to: permission(Read))
+        |> allow(role("editor"), to: permission(Edit))
+      let expected =
+        base
+        |> deny(role("reviewer"), to: permission(Read))
+        |> allow(role("editor"), to: permission(Edit))
+
+      // Act
+      let actual = add_rule_entries(base, from: source)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(expected)
+      |> or_fail_with(
+        "Stored and declared entries need the same order and evidence positions",
+      )
+    }),
+    it("reject an unknown saved matcher before adding any entries", fn() {
+      // Arrange
+      let base = rules() |> allow(anyone(), to: permission(Read))
+      let assert Ok(stored) =
+        save(rules() |> deny(role("editor"), to: permission(Read)))
+      let assert Ok(names) =
+        create_rule_names(operations: [#("read", Read)], matchers: [])
+
+      // Act
+      let actual = apply_saved_entries(base, stored, names)
+
+      // Assert
+      actual
+      |> should
+      |> be_equal(
+        Error(Invalid(
+          "Invalid saved authorization rules",
+          UnknownReference(MatcherName, "editor"),
+        )),
+      )
+      |> or_fail_with("A missing denial registration must fail the entire load")
+    }),
     it("use the registered matcher from the guide", fn() {
       // Act
       let actual = saved()

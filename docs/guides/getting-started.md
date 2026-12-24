@@ -265,6 +265,30 @@ pub fn saved() -> Result(Verdict, Error(RuleFault)) {
 }
 ```
 
+To combine organization entries with rules in code, validate the full stored source against current registrations first. Use `add_rule_entries` to copy the entries in declaration order into the receiving policy. The receiving policy keeps its selected agent mode. A source's agent mode is separate from its entries. An explicit denial or a required review in either set still applies.
+
+### Add verified entries to a base policy <a href="https://github.com/TrustBound/dream_access/blob/1.0.0/test/snippets/apply_saved_entries.gleam"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a>
+
+```gleam
+import dream_access.{
+  type RuleFault, type RuleNames, type Rules, add_rule_entries,
+  deserialize_rules,
+}
+import dream_errors.{type Error}
+import gleam/result.{try}
+
+pub fn apply_saved_entries(
+  base: Rules(operation),
+  saved: String,
+  names: RuleNames(operation),
+) -> Result(Rules(operation), Error(RuleFault)) {
+  use local <- try(deserialize_rules(saved, using: names))
+  Ok(add_rule_entries(base, from: local))
+}
+```
+
+Resolve the source under the current organization. If a registration fails, stop the operation. Never continue with a partial policy. Rebuild from the original base after a change and retain the combined snapshot for audit positions.
+
 The application identifies recipients, reloads current membership and checks delegated grants. Include every reader, passing None for missing authority. An empty list means the accountable actor alone. In one store query, require the organization, ownership scope and item audience to match independently for each reader. A support reader and a finance reader can share an item open to either role. A finance-only item fails the support predicate. An agent acting as itself has no sponsor roles or person ownership.
 
 ### Compile the current audience <a href="https://github.com/TrustBound/dream_access/blob/1.0.0/test/snippets/audience.gleam"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a>
