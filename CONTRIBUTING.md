@@ -6,6 +6,8 @@ Read [AGENTS.md](AGENTS.md) and [STANDARDS.md](STANDARDS.md) before changing cod
 
 Install the versions in [CI](.github/workflows/ci.yml), Python with tomllib, Make and jq. Run `gleam deps download` and `make check`. The build treats warnings as errors, checks all source lines with Dream Test, verifies public examples and builds the documentation.
 
+After building documentation, `make check` verifies local page links and section targets in the rendered guides. To repeat that check, run `gleam docs build` followed by `python3 scripts/check-guide-links.py`. Give each contents link a matching HTML anchor in the guide. Gleam leaves Markdown headings without IDs.
+
 A feature branch with a release-only Git pin must supply its actual review target. Save the JSON from `gh pr view --json title,body,labels` in `build/pull_request.json` and run `BASE=origin/release/1.0.0 PULL_REQUEST=build/pull_request.json make check`. Before opening a PR, use your proposed title, body and labels in that file. Use the same flags with `gleam run -m our_standards -- --base=origin/release/1.0.0 --pull-request=build/pull_request.json` to regenerate the standards files. Check the resulting changes into Git.
 
 Run `python3 scripts/verify-checks.py` after a successful check to exercise the failure paths in a disposable copy. It changes an expectation, makes a README example stale, checks that agent names cannot impersonate typed references, and exposes an internal type. Each must stop the build at the expected check.

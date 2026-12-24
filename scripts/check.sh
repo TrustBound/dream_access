@@ -10,4 +10,5 @@ gleam test
 python3 scripts/check-consumer.py
 gleam run -m dream_snippets
 gleam docs build
+python3 scripts/check-guide-links.py
 sh scripts/standards.sh
