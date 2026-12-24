@@ -10,6 +10,7 @@ Dream Access evaluates typed permissions for people and agents. The caller suppl
 
 ## What's New
 
+- Add verified rule entries with `add_rule_entries` while preserving the receiving policy’s delegation mode, denials and approval requirements.
 - Document and test explicit delegation through one opaque agent reference with the caller’s own permissions intact.
 - Use opaque UUID-backed AgentRef values for agent matchers, actor paths and audit evidence. Reject changed or missing agent bindings in saved rules.
 - Capture the deciding rule and acting path with the verdict and compare policy results without exposing private values.

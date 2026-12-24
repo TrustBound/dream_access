@@ -8,6 +8,7 @@
 
 ### Added
 
+- Add verified rule entries with `add_rule_entries` while preserving the receiving policy’s delegation mode, denials and approval requirements.
 - Explain how a standalone consumer combines saved rules, delegation, shared readers and review. List all runtime dependencies.
 
 - Verify independent public rule imports with a downstream package and check its dependency graph.

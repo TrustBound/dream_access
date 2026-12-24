@@ -771,6 +771,36 @@ pub fn deny(
   Rules(..rules, entries: [Entry(who, permission, Refuse), ..rules.entries])
 }
 
+/// Add only the source rule entries, as if declared after the base entries.
+/// Keep the receiving policy's agent mode. Rebuild from the original base
+/// when registrations change. A denial or required review still applies.
+///
+/// ### Add verified entries to a base policy <a href="https://github.com/TrustBound/dream_access/blob/1.0.0/test/snippets/apply_saved_entries.gleam"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a>
+///
+/// ```gleam
+/// import dream_access.{
+///   type RuleFault, type RuleNames, type Rules, add_rule_entries,
+///   deserialize_rules,
+/// }
+/// import dream_errors.{type Error}
+/// import gleam/result.{try}
+///
+/// pub fn apply_saved_entries(
+///   base: Rules(operation),
+///   saved: String,
+///   names: RuleNames(operation),
+/// ) -> Result(Rules(operation), Error(RuleFault)) {
+///   use local <- try(deserialize_rules(saved, using: names))
+///   Ok(add_rule_entries(base, from: local))
+/// }
+/// ```
+pub fn add_rule_entries(
+  rules: Rules(operation),
+  from source: Rules(operation),
+) -> Rules(operation) {
+  Rules(..rules, entries: append(source.entries, rules.entries))
+}
+
 /// Check the current authority and every delegation against the same rule set.
 /// A person must hold the permission before an agent can exercise it.
 ///
