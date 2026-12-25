@@ -10,6 +10,8 @@ Dream Access evaluates typed permissions for people and agents. The caller suppl
 
 ## What's New
 
+- Before publishing, run `make check-registration`. It verifies that the installed Dream Standards rules flag both a self-dependency and an unshared public error for this package. Missing registration fails this separate check. Normal development uses `make check`.
+
 - Add verified rule entries with `add_rule_entries` while preserving the receiving policy’s delegation mode, denials and approval requirements.
 - Document and test explicit delegation through one opaque agent reference with the caller’s own permissions intact.
 - Use opaque UUID-backed AgentRef values for agent matchers, actor paths and audit evidence. Reject changed or missing agent bindings in saved rules.
