@@ -129,6 +129,8 @@ pub fn self() -> Verdict {
 
 An Ask is an outstanding requirement. The caller chooses how to present the question, combine requirements and verify evidence for this action. Never perform a write on an Ask. A denial takes precedence over review, and a plain allow cannot discard a review. A policy reference identifies a specific implementation and version supplied by the application.
 
+Within one evaluation, a personal rule can match again at each helper. Its review remains in the audit record once, at the first matching path. Separate rules that name the same reviewer still contribute separate evidence. The harness decides how to satisfy those requirements. Keep the rule snapshot alongside the audit record because rule positions belong to that snapshot.
+
 ### Request a reviewer without starting a queue <a href="https://github.com/TrustBound/dream_access/blob/1.0.0/test/snippets/review.gleam"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a>
 
 ```gleam
