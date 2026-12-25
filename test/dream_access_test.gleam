@@ -4130,6 +4130,113 @@ fn audit_tests() -> TestSuite {
         "Expected the operation to keep the named delegation rule distinct from the personal grant",
       )
     }),
+    it("preserve two distinct stand-in rules naming the same reviewer", fn() {
+      // Arrange
+      let review = ask(answered_by: role("reviewer"))
+      let policy =
+        rules()
+        |> allow(directly(anyone()), to: add_approval(permission(Read), review))
+        |> allow(
+          anyone(),
+          to: add_approval(when(permission(Read), has_delegation), review),
+        )
+        |> allow(through(anyone(), reader_ref()), to: permission(Read))
+        |> allow(through(anyone(), helper_ref()), to: permission(Read))
+      let person = Principal("lee", "lab", [])
+      let path = [reader_ref(), helper_ref()]
+      let actor = Actor(StandingInFor(person, GrantId("active")), path)
+      let action = Action(Read, "lab", Some("lee"))
+      // Act
+      let actual = authorize_with_audit(policy, actor, action)
+      // Assert
+      actual
+      |> should
+      |> be_equal(AuditRecord(
+        actor,
+        action,
+        Ask(Outstanding(review, review)),
+        Combined(
+          MatchedRule(3, directly(anyone()), []),
+          MatchedRule(2, anyone(), path),
+        ),
+      ))
+      |> or_fail_with(
+        "Preserve both sources when a stand-in condition independently requires the same reviewer",
+      )
+    }),
+    it("carry one personal review past a separate intermediary review", fn() {
+      // Arrange
+      let personal = ask(answered_by: owner())
+      let link = ask(answered_by: role("reviewer"))
+      let policy =
+        rules()
+        |> allow(anyone(), to: add_approval(permission(Read), personal))
+        |> allow(
+          through(anyone(), reader_ref()),
+          to: add_approval(permission(Read), link),
+        )
+        |> allow(through(anyone(), helper_ref()), to: permission(Read))
+      let person = Principal("lee", "lab", [])
+      let actor =
+        Actor(StandingInFor(person, GrantId("active")), [
+          reader_ref(),
+          helper_ref(),
+        ])
+      let action = Action(Read, "lab", Some("lee"))
+      // Act
+      let actual = authorize_with_audit(policy, actor, action)
+      // Assert
+      actual
+      |> should
+      |> be_equal(AuditRecord(
+        actor,
+        action,
+        Ask(Outstanding(personal, link)),
+        Combined(
+          MatchedRule(2, anyone(), []),
+          MatchedRule(1, through(anyone(), reader_ref()), [reader_ref()]),
+        ),
+      ))
+      |> or_fail_with(
+        "The intermediary review must not cause the same inherited rule to be added twice",
+      )
+    }),
+    it("distinguish a default review from a later matching rule", fn() {
+      // Arrange
+      let reviewer = role("reviewer")
+      let review = ask(answered_by: reviewer)
+      let policy =
+        rules()
+        |> allow(anyone(), to: permission(Read))
+        |> allow(
+          anyone(),
+          to: add_approval(when(permission(Read), has_delegation), review),
+        )
+        |> allow(through(anyone(), helper_ref()), to: permission(Read))
+        |> set_agent_default(AsksFirst(reviewer))
+      let path = [reader_ref(), helper_ref()]
+      let actor =
+        Actor(
+          StandingInFor(Principal("lee", "lab", []), GrantId("active")),
+          path,
+        )
+      let action = Action(Read, "lab", Some("lee"))
+      // Act
+      let actual = authorize_with_audit(policy, actor, action)
+      // Assert
+      actual
+      |> should
+      |> be_equal(AuditRecord(
+        actor,
+        action,
+        Ask(Outstanding(review, review)),
+        Combined(
+          DefaultReview(reviewer, [reader_ref()]),
+          MatchedRule(1, anyone(), path),
+        ),
+      ))
+      |> or_fail_with("A default review has no matching rule position")
+    }),
     it("retain the stand-in grant and inherited owner matcher", fn() {
       // Arrange
       let policy =

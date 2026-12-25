@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- Keep distinct review rules with the same reviewer and carry an inherited personal requirement only once through a chain of agents.
+
 - Restore section navigation and the Getting started link in the generated guides.
 
 ### Added

@@ -1433,14 +1433,12 @@ fn apply_restrictions(
   explicit: Decision,
 ) -> Decision {
   let personal =
-    index_fold(entries, Check(..check, result: None), apply_personal)
+    index_fold(entries, Check(..check, result: None), fn(state, entry, index) {
+      apply_personal(state, entry, index, previous.basis)
+    })
   case personal.result {
     None -> explicit
-    Some(result) ->
-      apply_personal_restriction(
-        explicit,
-        omit_repeated_review(result, previous),
-      )
+    Some(result) -> apply_personal_restriction(explicit, result)
   }
 }
 
@@ -1477,7 +1475,12 @@ fn authorize_unnamed(
   case any(entries, has_agent_permission(_, check)) {
     True -> get_decision(None, check.actor.through)
     False ->
-      apply_mode(mode, index_fold(entries, check, apply_personal), previous)
+      apply_mode(
+        mode,
+        index_fold(entries, check, fn(state, entry, index) {
+          apply_personal(state, entry, index, previous.basis)
+        }),
+      )
   }
 }
 
@@ -1505,39 +1508,66 @@ fn apply_personal(
   check: Check(operation),
   entry: Entry(operation),
   index: Int,
+  carried: Basis,
 ) -> Check(operation) {
   case entry.matcher {
     Anyone | Owner | Role(_) ->
-      apply_matcher(check, entry, index, ThroughAny(entry.matcher))
+      apply_matcher(
+        check,
+        omit_carried_review(entry, index, carried),
+        index,
+        ThroughAny(entry.matcher),
+      )
     _ -> check
   }
 }
 
-fn apply_mode(
-  mode: AgentDefault,
-  check: Check(operation),
-  previous: Decision,
-) -> Decision {
+fn apply_mode(mode: AgentDefault, check: Check(operation)) -> Decision {
   case check.result, mode {
     None, _ -> get_decision(None, check.actor.through)
     Some(Decision(Deny(_), _) as refusal), _ -> refusal
     Some(personal), AsksFirst(reviewer) ->
       apply_verdict(
-        omit_repeated_review(personal, previous),
+        personal,
         Decision(
           Ask(AnsweredBy(reviewer)),
           DefaultReview(reviewer, check.actor.through),
         ),
       )
-    Some(personal), _ -> omit_repeated_review(personal, previous)
+    Some(personal), _ -> personal
   }
 }
 
-// The caller already carries the principal's review forward.
-fn omit_repeated_review(personal: Decision, previous: Decision) -> Decision {
-  case personal.verdict == previous.verdict {
-    True -> Decision(Allow, personal.basis)
-    False -> personal
+// Rule positions are stable within this evaluation only. Recheck conditions
+// on the current path, but carry each inherited requirement just once.
+// Equal reviewer values from different entries remain separate evidence.
+fn omit_carried_review(
+  entry: Entry(operation),
+  index: Int,
+  carried: Basis,
+) -> Entry(operation) {
+  case entry.permission.approval {
+    None -> entry
+    Some(_) -> apply_carried_review(entry, has_rule(carried, index))
+  }
+}
+
+fn apply_carried_review(
+  entry: Entry(operation),
+  present: Bool,
+) -> Entry(operation) {
+  case present {
+    False -> entry
+    True ->
+      Entry(..entry, permission: Permission(..entry.permission, approval: None))
+  }
+}
+
+fn has_rule(basis: Basis, index: Int) -> Bool {
+  case basis {
+    MatchedRule(position, _, _) -> position == index
+    Combined(first, second) -> has_rule(first, index) || has_rule(second, index)
+    _ -> False
   }
 }
 
