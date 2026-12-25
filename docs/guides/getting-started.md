@@ -20,6 +20,7 @@ The [downstream project](https://github.com/TrustBound/dream_access/blob/8dcc284
 2. Save the rules and load them against the same registrations. An edit returns the exact review reference. The application handles the review and checks authority again before a write.
 3. For a shared read, keep each reader's identity and roles in a separate predicate. A missing reader prevents the read. Your store enforces every predicate in the same query.
 4. A member may act through the registered agent. Replacing the agent with a different reference produces a refusal. The comparison helper can test that verdict without exposing its message.
+5. Before constructing a stand-in actor, validate the current grant in the application. The shared read and audit retain the original grant and path. Losing the owner’s role prevents a shared read. Adding an unauthorized helper denies the operation and keeps the full path in the audit record.
 
 From the repository root, run `python3 scripts/check-consumer.py` to build and execute this example. The check reports [all resolved packages](https://github.com/TrustBound/dream_access/blob/8dcc2846f5f6806989566f6cc30144d856d21a85/scripts/consumer/manifest.toml) so you can verify the boundary independently of the library's development tools.
 
