@@ -8,6 +8,8 @@
 
 ### Added
 
+- Before publishing, run `make check-registration`. It verifies that the installed Dream Standards rules flag both a self-dependency and an unshared public error for this package. Missing registration fails this separate check. Normal development uses `make check`.
+
 - Add verified rule entries with `add_rule_entries` while preserving the receiving policy’s delegation mode, denials and approval requirements.
 - Explain how a standalone consumer combines saved rules, delegation, shared readers and review. List all runtime dependencies.
 
